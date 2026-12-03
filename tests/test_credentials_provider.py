@@ -1,6 +1,8 @@
 """Tests for IDaaSPamAwsCredentialsProvider."""
 
 import json
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import MagicMock
 
 import pytest
@@ -30,6 +32,7 @@ def _build_provider(
     role_arn="test-role-external-id",
     connect_timeout=None,
     read_timeout=None,
+    duration_seconds=None,
 ):
     """Create a provider with sensible defaults for testing."""
     if oidc_token_provider is None:
@@ -42,17 +45,61 @@ def _build_provider(
         role_arn=role_arn,
         connect_timeout=connect_timeout,
         read_timeout=read_timeout,
+        duration_seconds=duration_seconds,
     )
 
 
-def _make_http_response(body: str) -> HttpResponse:
-    """Create an HttpResponse with the given body."""
-    return HttpResponse(status_code=200, body=body)
+def _make_http_response(status_code: int, body: str) -> HttpResponse:
+    """Create an HttpResponse with the given status code and body."""
+    return HttpResponse(status_code=status_code, body=body)
 
 
 # ===========================================================================
 # __init__ parameter validation tests
 # ===========================================================================
+
+
+@pytest.mark.parametrize("duration", [None, 900, 3600, 43200])
+def test_duration_query(duration, sample_sts_response):
+    provider = _build_provider(duration_seconds=duration)
+    assert provider.is_async_credential_update_enabled()
+    client = MagicMock()
+    client.send.return_value = MagicMock(status_code=200, body=json.dumps(sample_sts_response))
+    provider._get_new_session_credentials(client)
+    query = parse_qs(urlsplit(client.send.call_args.args[0].url).query)
+    assert query["cloudAccountRoleExternalId"] == [provider.role_arn]
+    assert query.get("durationSeconds") == (None if duration is None else [str(duration)])
+
+
+@pytest.mark.parametrize("duration", [899, 43201, True, 900.5, "900"])
+def test_invalid_duration(duration):
+    with pytest.raises(ValueError, match="Session duration"):
+        _build_provider(duration_seconds=duration)
+
+
+def test_already_expired_pam_response_is_rejected(sample_sts_response):
+    provider = _build_provider()
+    sample_sts_response["cloudAccountRoleAccessCredential"]["awsStsToken"]["expiration"] = "2000-01-01T00:00:00Z"
+    client = MagicMock()
+    client.send.return_value = MagicMock(status_code=200, body=json.dumps(sample_sts_response))
+    with pytest.raises(ValueError, match="expired"):
+        provider._get_new_session_credentials(client)
+    assert provider.expiration is None
+
+
+def test_envelope_expiry_drives_all_refresh_points(sample_sts_response):
+    provider = _build_provider()
+    now = datetime.now(timezone.utc)
+    earlier = int((now + timedelta(minutes=15)).timestamp())
+    sample_sts_response["cloudAccountRoleAccessCredential"]["accessCredentialExpiresAt"] = earlier
+    client = MagicMock()
+    client.send.return_value = MagicMock(status_code=200, body=json.dumps(sample_sts_response))
+    result = provider._get_new_session_credentials(client)
+    expected = datetime.fromtimestamp(earlier, timezone.utc)
+    assert result.expires_at == provider.expiration == expected
+    # Both points derive from the envelope even though the vendor timestamp is years away.
+    assert abs(result.prefetch_time - (expected - (expected - now) / 3)) < timedelta(seconds=1)
+    assert abs(result.stale_time - (expected - (expected - now) / 5)) < timedelta(seconds=1)
 
 
 class TestCredentialsProviderInit:
@@ -116,7 +163,7 @@ class TestCredentialsProviderSuccessPath:
     def test_successful_credential_retrieval(self, mock_oidc_token_provider, sample_sts_response):
         provider = _build_provider(oidc_token_provider=mock_oidc_token_provider)
         mock_client = MagicMock()
-        mock_client.send.return_value = _make_http_response(json.dumps(sample_sts_response))
+        mock_client.send.return_value = _make_http_response(200, json.dumps(sample_sts_response))
 
         result = provider._get_new_session_credentials(mock_client)
 
@@ -128,7 +175,7 @@ class TestCredentialsProviderSuccessPath:
     def test_stale_and_prefetch_times_are_before_expiration(self, mock_oidc_token_provider, sample_sts_response):
         provider = _build_provider(oidc_token_provider=mock_oidc_token_provider)
         mock_client = MagicMock()
-        mock_client.send.return_value = _make_http_response(json.dumps(sample_sts_response))
+        mock_client.send.return_value = _make_http_response(200, json.dumps(sample_sts_response))
 
         result = provider._get_new_session_credentials(mock_client)
 
@@ -141,7 +188,7 @@ class TestCredentialsProviderSuccessPath:
     def test_oidc_token_is_sent_in_authorization_header(self, mock_oidc_token_provider, sample_sts_response):
         provider = _build_provider(oidc_token_provider=mock_oidc_token_provider)
         mock_client = MagicMock()
-        mock_client.send.return_value = _make_http_response(json.dumps(sample_sts_response))
+        mock_client.send.return_value = _make_http_response(200, json.dumps(sample_sts_response))
 
         provider._get_new_session_credentials(mock_client)
 
@@ -156,7 +203,7 @@ class TestCredentialsProviderSuccessPath:
             idaas_instance_id="inst-123",
         )
         mock_client = MagicMock()
-        mock_client.send.return_value = _make_http_response(json.dumps(sample_sts_response))
+        mock_client.send.return_value = _make_http_response(200, json.dumps(sample_sts_response))
 
         provider._get_new_session_credentials(mock_client)
 
@@ -175,15 +222,31 @@ class TestCredentialsProviderErrorPaths:
     def test_non_json_response_raises_credential_exception(self, mock_oidc_token_provider):
         provider = _build_provider(oidc_token_provider=mock_oidc_token_provider)
         mock_client = MagicMock()
-        mock_client.send.return_value = _make_http_response("not-valid-json")
+        mock_client.send.return_value = _make_http_response(200, "not-valid-json")
 
         with pytest.raises(CredentialException):
+            provider._get_new_session_credentials(mock_client)
+
+    def test_http_error_status_raises_credential_exception(self, mock_oidc_token_provider):
+        provider = _build_provider(oidc_token_provider=mock_oidc_token_provider)
+        mock_client = MagicMock()
+        mock_client.send.return_value = _make_http_response(403, "Forbidden")
+
+        with pytest.raises(CredentialException, match="HTTP 403"):
+            provider._get_new_session_credentials(mock_client)
+
+    def test_http_500_error_raises_credential_exception(self, mock_oidc_token_provider):
+        provider = _build_provider(oidc_token_provider=mock_oidc_token_provider)
+        mock_client = MagicMock()
+        mock_client.send.return_value = _make_http_response(500, "Internal Server Error")
+
+        with pytest.raises(CredentialException, match="HTTP 500"):
             provider._get_new_session_credentials(mock_client)
 
     def test_missing_top_level_key_raises_credential_exception(self, mock_oidc_token_provider):
         provider = _build_provider(oidc_token_provider=mock_oidc_token_provider)
         mock_client = MagicMock()
-        mock_client.send.return_value = _make_http_response(json.dumps({"someOtherKey": {}}))
+        mock_client.send.return_value = _make_http_response(200, json.dumps({"someOtherKey": {}}))
 
         with pytest.raises(CredentialException):
             provider._get_new_session_credentials(mock_client)
@@ -192,7 +255,7 @@ class TestCredentialsProviderErrorPaths:
         provider = _build_provider(oidc_token_provider=mock_oidc_token_provider)
         response_data = {"cloudAccountRoleAccessCredential": {"otherField": "value"}}
         mock_client = MagicMock()
-        mock_client.send.return_value = _make_http_response(json.dumps(response_data))
+        mock_client.send.return_value = _make_http_response(200, json.dumps(response_data))
 
         with pytest.raises(CredentialException):
             provider._get_new_session_credentials(mock_client)
@@ -209,7 +272,7 @@ class TestCredentialsProviderErrorPaths:
             }
         }
         mock_client = MagicMock()
-        mock_client.send.return_value = _make_http_response(json.dumps(response_data))
+        mock_client.send.return_value = _make_http_response(200, json.dumps(response_data))
 
         with pytest.raises(CredentialException):
             provider._get_new_session_credentials(mock_client)
@@ -226,7 +289,7 @@ class TestCredentialsProviderErrorPaths:
             }
         }
         mock_client = MagicMock()
-        mock_client.send.return_value = _make_http_response(json.dumps(response_data))
+        mock_client.send.return_value = _make_http_response(200, json.dumps(response_data))
 
         with pytest.raises(CredentialException):
             provider._get_new_session_credentials(mock_client)
@@ -243,7 +306,7 @@ class TestCredentialsProviderErrorPaths:
             }
         }
         mock_client = MagicMock()
-        mock_client.send.return_value = _make_http_response(json.dumps(response_data))
+        mock_client.send.return_value = _make_http_response(200, json.dumps(response_data))
 
         with pytest.raises(CredentialException):
             provider._get_new_session_credentials(mock_client)
@@ -251,7 +314,7 @@ class TestCredentialsProviderErrorPaths:
     def test_empty_response_body_raises_credential_exception(self, mock_oidc_token_provider):
         provider = _build_provider(oidc_token_provider=mock_oidc_token_provider)
         mock_client = MagicMock()
-        mock_client.send.return_value = _make_http_response("")
+        mock_client.send.return_value = _make_http_response(200, "")
 
         with pytest.raises(CredentialException):
             provider._get_new_session_credentials(mock_client)
@@ -259,7 +322,7 @@ class TestCredentialsProviderErrorPaths:
     def test_null_response_map_raises_credential_exception(self, mock_oidc_token_provider):
         provider = _build_provider(oidc_token_provider=mock_oidc_token_provider)
         mock_client = MagicMock()
-        mock_client.send.return_value = _make_http_response("null")
+        mock_client.send.return_value = _make_http_response(200, "null")
 
         with pytest.raises(CredentialException):
             provider._get_new_session_credentials(mock_client)
@@ -280,7 +343,7 @@ class TestCredentialsProviderProperties:
     def test_oidc_token_updated_after_retrieval(self, mock_oidc_token_provider, sample_sts_response):
         provider = _build_provider(oidc_token_provider=mock_oidc_token_provider)
         mock_client = MagicMock()
-        mock_client.send.return_value = _make_http_response(json.dumps(sample_sts_response))
+        mock_client.send.return_value = _make_http_response(200, json.dumps(sample_sts_response))
 
         assert provider.oidc_token is None
         provider._get_new_session_credentials(mock_client)
@@ -289,7 +352,7 @@ class TestCredentialsProviderProperties:
     def test_expiration_updated_after_retrieval(self, mock_oidc_token_provider, sample_sts_response):
         provider = _build_provider(oidc_token_provider=mock_oidc_token_provider)
         mock_client = MagicMock()
-        mock_client.send.return_value = _make_http_response(json.dumps(sample_sts_response))
+        mock_client.send.return_value = _make_http_response(200, json.dumps(sample_sts_response))
 
         assert provider.expiration is None
         provider._get_new_session_credentials(mock_client)

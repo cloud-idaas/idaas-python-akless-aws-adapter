@@ -26,6 +26,20 @@ def _patch_factory_dependencies():
     ]
 
 
+def test_factory_can_select_foreground_prefetch():
+    patches = _patch_factory_dependencies()
+    for patcher in patches:
+        patcher.start()
+    try:
+        provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
+            "role", duration_seconds=3600, async_credential_update_enabled=False,
+        )
+        assert not provider.is_async_credential_update_enabled()
+    finally:
+        for patcher in patches:
+            patcher.stop()
+
+
 class TestCredentialFactory:
     """Tests for factory method return types."""
 

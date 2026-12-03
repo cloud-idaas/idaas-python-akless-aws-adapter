@@ -3,11 +3,17 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
-[![Version](https://img.shields.io/badge/version-0.0.1b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
+[![Version](https://img.shields.io/badge/version-0.0.2b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
 
 简体中文 | [English](README.md)
 
 IDaaS（身份即服务）AKless AWS 适配器的 Python SDK —— 通过 IDaaS PAM（特权访问管理）获取 AWS STS 临时凭证，实现无 AccessKey 访问 AWS 服务。
+
+## STS 有效期
+
+请先发布 `cloud-idaas-core 0.0.6b0`，再发布此 adapter。若要在调用线程执行预取，可向 Provider 或工厂传入 `async_credential_update_enabled=False`。
+
+Provider 构造函数和凭证工厂方法支持可选关键字参数 `duration_seconds`，范围为 900 到 43200 秒。省略该参数时，请求沿用 PAM 的默认有效期。SDK 按响应中的实际剩余寿命计算刷新点，达到 2/3 后取凭证触发后台预取，达到 4/5 后取凭证同步刷新。
 
 ## 工作原理
 
@@ -35,7 +41,7 @@ IDaaS（身份即服务）AKless AWS 适配器的 Python SDK —— 通过 IDaaS
 
 - Python >= 3.9
 - 依赖：
-  - cloud-idaas-core >= 0.0.5b0
+  - cloud-idaas-core >= 0.0.6b0
   - boto3 >= 1.26.0（可选，仅 `get_boto3_session()` 需要）
 
 ## 安装
@@ -83,7 +89,8 @@ IDaaSCredentialProviderFactory.init()
 
 # 2. 创建 AWS 凭证提供器
 provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
-    role_arn="your-role-arn"
+    role_arn="your-role-arn",
+    duration_seconds=1800,
 )
 
 # 3. 创建 boto3 Session 并访问任意 AWS 服务
@@ -105,7 +112,8 @@ IDaaSCredentialProviderFactory.init()
 
 # 创建凭证提供器
 provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
-    role_arn="your-role-arn"
+    role_arn="your-role-arn",
+    duration_seconds=1800,
 )
 
 # 创建 boto3 Session 和 S3 客户端
@@ -129,7 +137,8 @@ IDaaSCredentialProviderFactory.init()
 
 # 创建凭证提供器
 provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
-    role_arn="your-role-arn"
+    role_arn="your-role-arn",
+    duration_seconds=1800,
 )
 
 # 创建 boto3 Session 和 DynamoDB 客户端
@@ -150,7 +159,8 @@ for table in response["TableNames"]:
 from cloud_idaas.adapter.aws.pam import IDaaSPamAklessCredentialFactory
 
 provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
-    role_arn="your-role-arn"
+    role_arn="your-role-arn",
+    duration_seconds=1800,
 )
 
 # 获取原始凭证
@@ -167,7 +177,8 @@ print(f"过期时间: {creds.expiration}")
 from cloud_idaas.adapter.aws.pam import IDaaSPamAklessCredentialFactory
 
 with IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
-    role_arn="your-role-arn"
+    role_arn="your-role-arn",
+    duration_seconds=1800,
 ) as provider:
     session = provider.get_boto3_session(region_name="us-east-1")
     s3 = session.client("s3")
@@ -215,6 +226,8 @@ provider = IDaaSPamAwsCredentialsProvider(
 | role_arn | str | 是 | - | 云账号角色 ARN |
 | connect_timeout | int | 否 | 5000 | 连接超时时间（毫秒） |
 | read_timeout | int | 否 | 10000 | 读取超时时间（毫秒） |
+| duration_seconds | int | 否 | PAM 默认值 | 请求的 STS 有效期（900–43200 秒） |
+| async_credential_update_enabled | bool | 否 | True | 在后台执行预取 |
 
 #### 方法
 

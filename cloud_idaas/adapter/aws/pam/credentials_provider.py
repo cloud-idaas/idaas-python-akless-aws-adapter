@@ -7,7 +7,8 @@ Can be used directly with boto3 via ``get_boto3_session()``.
 
 import json
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -18,6 +19,7 @@ from cloud_idaas.adapter.aws.domain.constants import (
     AWS_SESSION_TOKEN,
     AWS_STS_TOKEN,
     CLOUD_ACCOUNT_ROLE_ACCESS_CREDENTIAL,
+    CLOUD_ACCOUNT_ROLE_DURATION_SECONDS,
     CLOUD_ACCOUNT_ROLE_EXTERNAL_ID,
     OBTAIN_ACCESS_CREDENTIAL_PATH,
 )
@@ -63,8 +65,10 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
         idaas_instance_id: IDaaS instance ID.
         oidc_token_provider: OIDC Token provider from Core SDK.
         role_arn: Cloud Account Role ARN.
+        duration_seconds: Optional requested STS lifetime (900 to 43200 seconds).
         connect_timeout: Connection timeout in milliseconds. Defaults to 5000.
         read_timeout: Read timeout in milliseconds. Defaults to 10000.
+        async_credential_update_enabled: Run prefetch in the background (defaults to True).
 
     Raises:
         ValueError: If any required parameter is empty or None.
@@ -79,7 +83,16 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
         role_arn: str,
         connect_timeout: Optional[int] = None,
         read_timeout: Optional[int] = None,
+        duration_seconds: Optional[int] = None,
+        async_credential_update_enabled: bool = True,
     ) -> None:
+        if duration_seconds is not None and (
+            isinstance(duration_seconds, bool)
+            or not isinstance(duration_seconds, int)
+            or not 900 <= duration_seconds <= 43200
+        ):
+            raise ValueError("Session duration must be an integer between 900 and 43200 seconds.")
+        self._duration_seconds = duration_seconds
         if not developer_api_endpoint:
             raise ValueError("developer_api_endpoint cannot be empty.")
         if not idaas_instance_id:
@@ -89,7 +102,10 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
         if not role_arn:
             raise ValueError("role_arn cannot be empty.")
 
-        super().__init__(stale_value_behavior=StaleValueBehavior.STRICT)
+        super().__init__(
+            async_credential_update_enabled=async_credential_update_enabled,
+            stale_value_behavior=StaleValueBehavior.STRICT,
+        )
 
         self.role_arn: str = role_arn
         self.oidc_token_provider: OidcTokenProvider = oidc_token_provider
@@ -100,6 +116,10 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
         self.developer_api_endpoint: str = developer_api_endpoint
         self.developer_api_path: str = OBTAIN_ACCESS_CREDENTIAL_PATH % self.idaas_instance_id
 
+        self._http_client: HttpClient = DefaultHttpClient(
+            connect_timeout=self.connect_timeout,
+            read_timeout=self.read_timeout,
+        )
         self._oidc_token: Optional[str] = None
         self._expiration: Optional[datetime] = None
 
@@ -163,11 +183,7 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
         )
 
     def _refresh_credential(self) -> RefreshResult[AwsSessionCredentials]:
-        client = DefaultHttpClient(
-            connect_timeout=self.connect_timeout,
-            read_timeout=self.read_timeout,
-        )
-        return self._get_new_session_credentials(client)
+        return self._get_new_session_credentials(self._http_client)
 
     def _get_new_session_credentials(self, client: HttpClient) -> RefreshResult[AwsSessionCredentials]:
         """Obtain new AWS STS temporary credentials from the PAM Developer API."""
@@ -175,6 +191,8 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
         self._oidc_token = token
 
         queries = {CLOUD_ACCOUNT_ROLE_EXTERNAL_ID: self.role_arn}
+        if self._duration_seconds is not None:
+            queries[CLOUD_ACCOUNT_ROLE_DURATION_SECONDS] = str(self._duration_seconds)
 
         parsed = urlparse(self.developer_api_endpoint)
         protocol = parsed.scheme or "https"
@@ -190,8 +208,13 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
         http_response = client.send(http_request)
         response_body = http_response.body
 
+        if http_response.status_code != 200:
+            raise CredentialException(
+                error_message=f"PAM Developer API returned HTTP {http_response.status_code}: {response_body}."
+            )
+
         try:
-            response_map = json.loads(response_body)
+            response_map = json.loads(response_body, parse_float=Decimal)
         except (json.JSONDecodeError, TypeError) as exc:
             raise CredentialException(
                 error_message=f"Error retrieving credentials from PAM result: {response_body}."
@@ -214,12 +237,7 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
             raise CredentialException(error_message=f"Error retrieving credentials from PAM result: {response_body}.")
 
         expiration_str = sts_token[AWS_EXPIRATION]
-        expiration_datetime = RequestUtil.get_utc_date(expiration_str)
-        self._expiration = expiration_datetime
-
-        now = datetime.now(timezone.utc)
-        expires_in = expiration_datetime - now
-        expires_in_secs = max(expires_in.total_seconds(), 0)
+        expiration_datetime = RequestUtil.get_pam_sts_expiration(expiration_str, access_credential)
 
         credential = AwsSessionCredentials(
             access_key_id=sts_token[AWS_ACCESS_KEY_ID],
@@ -228,13 +246,6 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
             expiration=expiration_datetime,
         )
 
-        # staleTime: 4/5 of lifetime, prefetchTime: 2/3 of lifetime
-        # Consistent with IDaaSMachineCredentialProvider in core SDK.
-        stale_time = expiration_datetime - timedelta(seconds=expires_in_secs / 5)
-        prefetch_time = expiration_datetime - timedelta(seconds=expires_in_secs / 3)
-
-        return RefreshResult(
-            value=credential,
-            stale_time=stale_time,
-            prefetch_time=prefetch_time,
-        )
+        result = RefreshResult.from_expiration(credential, datetime.now(timezone.utc), expiration_datetime)
+        self._expiration = expiration_datetime
+        return result

@@ -3,11 +3,17 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
-[![Version](https://img.shields.io/badge/version-0.0.1b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
+[![Version](https://img.shields.io/badge/version-0.0.2b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
 
 [简体中文](README_zh.md) | English
 
 Python SDK for IDaaS (Identity as a Service) AKless AWS Adapter — Enables AK-free authentication for AWS services using IDaaS PAM (Privileged Access Management) to obtain AWS STS temporary credentials.
+
+## STS session duration
+
+Publish `cloud-idaas-core 0.0.6b0` before this adapter. To run prefetch on the calling thread, pass `async_credential_update_enabled=False` to the provider or factory.
+
+The provider constructor and credential factory methods accept the optional keyword `duration_seconds` (900 to 43200). Omitting it leaves the requested duration up to PAM. The provider uses the expiration returned by PAM to start background prefetch at two thirds of the remaining lifetime and synchronous refresh at four fifths.
 
 ## How It Works
 
@@ -35,7 +41,7 @@ Python SDK for IDaaS (Identity as a Service) AKless AWS Adapter — Enables AK-f
 
 - Python >= 3.9
 - Dependencies:
-  - cloud-idaas-core >= 0.0.5b0
+  - cloud-idaas-core >= 0.0.6b0
   - boto3 >= 1.26.0 (optional, required only for `get_boto3_session()`)
 
 ## Installation
@@ -83,7 +89,8 @@ IDaaSCredentialProviderFactory.init()
 
 # 2. Create an AWS credentials provider
 provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
-    role_arn="your-role-arn"
+    role_arn="your-role-arn",
+    duration_seconds=1800,
 )
 
 # 3. Create a boto3 session and use any AWS service
@@ -105,7 +112,8 @@ IDaaSCredentialProviderFactory.init()
 
 # Create credentials provider
 provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
-    role_arn="your-role-arn"
+    role_arn="your-role-arn",
+    duration_seconds=1800,
 )
 
 # Create boto3 session and S3 client
@@ -129,7 +137,8 @@ IDaaSCredentialProviderFactory.init()
 
 # Create credentials provider
 provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
-    role_arn="your-role-arn"
+    role_arn="your-role-arn",
+    duration_seconds=1800,
 )
 
 # Create boto3 session and DynamoDB client
@@ -150,7 +159,8 @@ For scenarios where you need raw credentials without boto3:
 from cloud_idaas.adapter.aws.pam import IDaaSPamAklessCredentialFactory
 
 provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
-    role_arn="your-role-arn"
+    role_arn="your-role-arn",
+    duration_seconds=1800,
 )
 
 # Get raw credentials
@@ -167,7 +177,8 @@ print(f"Expiration: {creds.expiration}")
 from cloud_idaas.adapter.aws.pam import IDaaSPamAklessCredentialFactory
 
 with IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
-    role_arn="your-role-arn"
+    role_arn="your-role-arn",
+    duration_seconds=1800,
 ) as provider:
     session = provider.get_boto3_session(region_name="us-east-1")
     s3 = session.client("s3")
@@ -215,6 +226,8 @@ Core credentials provider. Obtains AWS STS temporary credentials from the PAM De
 | role_arn | str | Yes | - | Cloud Account Role ARN |
 | connect_timeout | int | No | 5000 | Connection timeout in milliseconds |
 | read_timeout | int | No | 10000 | Read timeout in milliseconds |
+| duration_seconds | int | No | PAM default | Requested STS validity in seconds (900–43200) |
+| async_credential_update_enabled | bool | No | True | Run prefetch in the background |
 
 #### Methods
 
