@@ -3,7 +3,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
-[![Version](https://img.shields.io/badge/version-0.0.2b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
+[![Version](https://img.shields.io/badge/version-0.0.3b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
 
 简体中文 | [English](README.md)
 
@@ -11,7 +11,7 @@ IDaaS（身份即服务）AKless AWS 适配器的 Python SDK —— 通过 IDaaS
 
 ## STS 有效期
 
-请先发布 `cloud-idaas-core 0.0.6b0`，再发布此 adapter。若要在调用线程执行预取，可向 Provider 或工厂传入 `async_credential_update_enabled=False`。
+此适配器要求 `cloud-idaas-core` 0.0.7b0 或更新版本。若要在调用线程执行预取，可向 Provider 或工厂传入 `async_credential_update_enabled=False`。
 
 Provider 构造函数和凭证工厂方法支持可选关键字参数 `duration_seconds`，范围为 900 到 43200 秒。省略该参数时，请求沿用 PAM 的默认有效期。SDK 按响应中的实际剩余寿命计算刷新点，达到 2/3 后取凭证触发后台预取，达到 4/5 后取凭证同步刷新。
 
@@ -39,10 +39,9 @@ Provider 构造函数和凭证工厂方法支持可选关键字参数 `duration_
 
 ## 环境要求
 
-- Python >= 3.9
-- 依赖：
-  - cloud-idaas-core >= 0.0.6b0
-  - boto3 >= 1.26.0（可选，仅 `get_boto3_session()` 需要）
+- Python 3.9 及以上支持通过 `resolve_credentials()` 获取 STS 临时凭据。
+- `get_boto3_session()` 和 AWS 客户端凭据自动轮转需要 Python 3.10 及以上，并安装 `[boto3]` 扩展。
+- 依赖 `cloud-idaas-core>=0.0.7b0`。
 
 ## 安装
 
@@ -50,15 +49,17 @@ Provider 构造函数和凭证工厂方法支持可选关键字参数 `duration_
 # 基础安装（仅 resolve_credentials()）
 pip install cloud-idaas-akless-aws-adapter
 
-# 包含 boto3 支持（用于 get_boto3_session()）
-pip install cloud-idaas-akless-aws-adapter[boto3]
+# 包含 boto3 支持（Python 3.10 及以上）
+pip install "cloud-idaas-akless-aws-adapter[boto3]"
 ```
+
+PAM 异常保留可用的 `error_code`、`request_id` 和 `status_code`，并对消息中的凭据脱敏。可通过 `stale_value_behavior` 设置刷新策略，默认 `LENIENT`，仅在凭据仍有效时允许复用缓存。
 
 ## 前置准备
 
 本 SDK 依赖 [cloud-idaas-core](https://pypi.org/project/cloud-idaas-core/)，使用本适配器前需要先完成 IDaaS Core SDK 的初始化。
 
-1. 安装并配置 `cloud-idaas-core`，详情参见 [cloud-idaas-core README](https://github.com/aliyunidaas-lab/idaas-python-core-sdk/blob/main/README_zh.md)。
+1. 安装并配置 `cloud-idaas-core`，详情参见 [cloud-idaas-core README](https://github.com/cloud-idaas/idaas-python-core-sdk/blob/main/README_zh.md)。
 
 2. 在配置文件中，将 `scope` 设置为 IDaaS PAM 内置 scope：
 
@@ -93,13 +94,14 @@ provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
     duration_seconds=1800,
 )
 
-# 3. 创建 boto3 Session 并访问任意 AWS 服务
-session = provider.get_boto3_session(region_name="us-east-1")
-s3 = session.client("s3")
-print(s3.list_buckets())
+# 3. 获取 STS 临时凭据
+credentials = provider.resolve_credentials()
+print(f"STS 凭据到期时间 {credentials.expiration}")
 ```
 
 ## 使用示例
+
+创建 boto3 Session 的示例需要 Python 3.10 及以上，并安装 `[boto3]` 扩展。
 
 ### Amazon S3
 
@@ -156,7 +158,10 @@ for table in response["TableNames"]:
 无需 boto3 即可获取原始凭证：
 
 ```python
+from cloud_idaas.core import IDaaSCredentialProviderFactory
 from cloud_idaas.adapter.aws.pam import IDaaSPamAklessCredentialFactory
+
+IDaaSCredentialProviderFactory.init()
 
 provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
     role_arn="your-role-arn",
@@ -165,16 +170,17 @@ provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
 
 # 获取原始凭证
 creds = provider.resolve_credentials()
-print(f"AccessKeyId: {creds.access_key_id}")
-print(f"SecretAccessKey: {creds.secret_access_key}")
-print(f"SessionToken: {creds.session_token}")
+print(f"已获取 STS 凭据 {bool(creds.access_key_id)}")
 print(f"过期时间: {creds.expiration}")
 ```
 
 ### 使用上下文管理器
 
 ```python
+from cloud_idaas.core import IDaaSCredentialProviderFactory
 from cloud_idaas.adapter.aws.pam import IDaaSPamAklessCredentialFactory
+
+IDaaSCredentialProviderFactory.init()
 
 with IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
     role_arn="your-role-arn",
@@ -190,12 +196,16 @@ with IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
 如果需要自定义端点、超时时间或使用自定义的 OIDC Token 提供器，可以直接使用构造函数：
 
 ```python
+from cloud_idaas.core import IDaaSCredentialProviderFactory
 from cloud_idaas.adapter.aws.pam import IDaaSPamAwsCredentialsProvider
+
+IDaaSCredentialProviderFactory.init()
+oidc_token_provider = IDaaSCredentialProviderFactory.get_idaas_credential_provider()
 
 provider = IDaaSPamAwsCredentialsProvider(
     developer_api_endpoint="https://your-pam-endpoint.example.com",
     idaas_instance_id="your-instance-id",
-    oidc_token_provider=oidc_token_provider,  # 从 Core SDK 获取
+    oidc_token_provider=oidc_token_provider,
     role_arn="your-role-arn",
     connect_timeout=3000,
     read_timeout=8000,
@@ -234,7 +244,7 @@ provider = IDaaSPamAwsCredentialsProvider(
 | 方法 | 返回类型 | 描述 |
 |------|----------|------|
 | `resolve_credentials()` | `AwsSessionCredentials` | 返回缓存的凭证（包含 `access_key_id`、`secret_access_key`、`session_token`、`expiration`），过期时自动刷新 |
-| `get_boto3_session(**kwargs)` | `boto3.Session` | 使用当前凭证创建 boto3 Session（静态快照，不自动刷新） |
+| `get_boto3_session(**kwargs)` | `boto3.Session` | 创建支持 PAM 凭据自动轮转的 boto3 Session |
 | `close()` | None | 释放资源 |
 
 ### AwsSessionCredentials
@@ -252,6 +262,10 @@ provider = IDaaSPamAwsCredentialsProvider(
 
 - **邮箱**：cloudidaas@list.alibaba-inc.com
 - **问题反馈**：如有问题或建议，请提交 Issue
+
+## 维护者
+
+GitHub 和 PyPI 的发布步骤见[发布说明](RELEASING.md)。
 
 ## 许可证
 

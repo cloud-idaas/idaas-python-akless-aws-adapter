@@ -5,12 +5,10 @@ using an OIDC Token, with automatic caching and expiration-based refresh.
 Can be used directly with boto3 via ``get_boto3_session()``.
 """
 
-import json
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal
 from typing import Any, Optional
-from urllib.parse import urlparse
 
 from cloud_idaas.adapter.aws.domain.constants import (
     AWS_ACCESS_KEY_ID,
@@ -18,14 +16,19 @@ from cloud_idaas.adapter.aws.domain.constants import (
     AWS_SECRET_ACCESS_KEY,
     AWS_SESSION_TOKEN,
     AWS_STS_TOKEN,
-    CLOUD_ACCOUNT_ROLE_ACCESS_CREDENTIAL,
     CLOUD_ACCOUNT_ROLE_DURATION_SECONDS,
     CLOUD_ACCOUNT_ROLE_EXTERNAL_ID,
     OBTAIN_ACCESS_CREDENTIAL_PATH,
 )
+from cloud_idaas.adapter.aws.pam._pam_response import (
+    PamHttpClient,
+    get_cached_credential,
+    https_endpoint,
+    invalid_response,
+    read_sts,
+)
 from cloud_idaas.core import CredentialException, HttpConstants
 from cloud_idaas.core.cache import RefreshResult, StaleValueBehavior
-from cloud_idaas.core.http.default_http_client import DefaultHttpClient
 from cloud_idaas.core.http.http_client import HttpClient
 from cloud_idaas.core.http.http_method import HttpMethod
 from cloud_idaas.core.http.http_request import HttpRequest
@@ -45,9 +48,9 @@ class AwsSessionCredentials:
         expiration: Credential expiration time (UTC), or ``None`` if unknown.
     """
 
-    access_key_id: str
-    secret_access_key: str
-    session_token: str
+    access_key_id: str = field(repr=False)
+    secret_access_key: str = field(repr=False)
+    session_token: str = field(repr=False)
     expiration: Optional[datetime] = None
 
 
@@ -85,6 +88,7 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
         read_timeout: Optional[int] = None,
         duration_seconds: Optional[int] = None,
         async_credential_update_enabled: bool = True,
+        stale_value_behavior: StaleValueBehavior = StaleValueBehavior.LENIENT,
     ) -> None:
         if duration_seconds is not None and (
             isinstance(duration_seconds, bool)
@@ -93,9 +97,7 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
         ):
             raise ValueError("Session duration must be an integer between 900 and 43200 seconds.")
         self._duration_seconds = duration_seconds
-        if not developer_api_endpoint:
-            raise ValueError("developer_api_endpoint cannot be empty.")
-        if not idaas_instance_id:
+        if not isinstance(idaas_instance_id, str) or not idaas_instance_id.strip():
             raise ValueError("idaas_instance_id cannot be empty.")
         if oidc_token_provider is None:
             raise ValueError("oidc_token_provider cannot be None.")
@@ -104,7 +106,8 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
 
         super().__init__(
             async_credential_update_enabled=async_credential_update_enabled,
-            stale_value_behavior=StaleValueBehavior.STRICT,
+            stale_value_behavior=stale_value_behavior,
+            share_refresh=True,
         )
 
         self.role_arn: str = role_arn
@@ -113,10 +116,11 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
         self.read_timeout: int = read_timeout if read_timeout is not None else 10000
         self.idaas_instance_id: str = idaas_instance_id
 
+        https_endpoint(developer_api_endpoint)
         self.developer_api_endpoint: str = developer_api_endpoint
         self.developer_api_path: str = OBTAIN_ACCESS_CREDENTIAL_PATH % self.idaas_instance_id
 
-        self._http_client: HttpClient = DefaultHttpClient(
+        self._http_client: HttpClient = PamHttpClient(
             connect_timeout=self.connect_timeout,
             read_timeout=self.read_timeout,
         )
@@ -148,56 +152,93 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
             An ``AwsSessionCredentials`` object containing accessKeyId,
             secretAccessKey, sessionToken, and expiration.
         """
-        return self.get_cached_result_supplier().get()
+        return get_cached_credential(self.get_cached_result_supplier())
 
     def get_boto3_session(self, **kwargs: Any) -> Any:
         """Create a ``boto3.Session`` with IDaaS PAM credentials.
 
-        Convenience method that creates a new boto3 Session pre-configured
-        with the current AWS STS credentials.
-
-        .. note::
-
-            The returned session holds a **static snapshot** of the current
-            credentials. It will **not** automatically refresh when the
-            credentials expire. For long-running workloads, call this method
-            again to obtain a session with fresh credentials.
-
-        Args:
-            **kwargs: Additional keyword arguments passed to ``boto3.Session``
-                (e.g., ``region_name``, ``profile_name``).
-
-        Returns:
-            A ``boto3.Session`` instance.
+        Requires Python 3.10 or newer and the ``boto3`` extra. Keep the
+        provider open while the session or its clients are in use so they can refresh.
         """
-        # Lazy import: boto3 is only needed when using this convenience method,
-        # not when using resolve_credentials() directly.
-        import boto3
+        if sys.version_info < (3, 10):
+            raise ImportError("get_boto3_session() requires Python 3.10 or newer. Use resolve_credentials() on 3.9.")
 
-        creds = self.resolve_credentials()
-        return boto3.Session(
-            aws_access_key_id=creds.access_key_id,
-            aws_secret_access_key=creds.secret_access_key,
-            aws_session_token=creds.session_token,
-            **kwargs,
-        )
+        import boto3
+        from botocore.credentials import CredentialProvider, Credentials, ReadOnlyCredentials
+        from botocore.session import get_session
+
+        def resolve():
+            credentials = self.resolve_credentials()
+            if credentials.expiration is None or credentials.expiration <= datetime.now(timezone.utc):
+                raise CredentialException("InvalidExpiration", "AWS session credentials require a future expiration")
+            return credentials
+
+        class PamCredentials(Credentials):
+            account_id = None
+
+            def __init__(self, method):
+                self.method = method
+
+            @property
+            def access_key(self):
+                return resolve().access_key_id
+
+            @property
+            def secret_key(self):
+                return resolve().secret_access_key
+
+            @property
+            def token(self):
+                return resolve().session_token
+
+            def get_frozen_credentials(self):
+                # Core owns the refresh policy. Each signing operation reads one complete generation.
+                credentials = resolve()
+                return ReadOnlyCredentials(
+                    credentials.access_key_id, credentials.secret_access_key, credentials.session_token,
+                )
+
+        class PamCredentialProvider(CredentialProvider):
+            METHOD = "idaas-pam"
+
+            def load(self):
+                return PamCredentials(self.METHOD)
+
+        # Do not permit boto3 to overwrite the PAM provider with static credentials.
+        forbidden = {"aws_access_key_id", "aws_secret_access_key", "aws_session_token", "aws_account_id"}
+        if forbidden.intersection(kwargs):
+            raise ValueError("Pass PAM credentials through the provider, not through boto3 session arguments")
+        session = kwargs.pop("botocore_session", None)
+        if session is None:
+            session = get_session()
+        elif session._credentials is not None:
+            raise ValueError("Pass a botocore session that has not loaded credentials")
+        boto_session = boto3.Session(botocore_session=session, **kwargs)
+        resolver = session.get_component("credential_provider")
+        if PamCredentialProvider.METHOD in [provider.METHOD for provider in resolver.providers]:
+            raise ValueError("The botocore session is already configured with PAM credentials")
+        if resolver.providers:
+            resolver.insert_before(resolver.providers[0].METHOD, PamCredentialProvider())
+        else:
+            resolver.providers.append(PamCredentialProvider())
+        return boto_session
 
     def _refresh_credential(self) -> RefreshResult[AwsSessionCredentials]:
         return self._get_new_session_credentials(self._http_client)
 
     def _get_new_session_credentials(self, client: HttpClient) -> RefreshResult[AwsSessionCredentials]:
         """Obtain new AWS STS temporary credentials from the PAM Developer API."""
+        endpoint = https_endpoint(self.developer_api_endpoint)
         token = self.oidc_token_provider.get_oidc_token()
+        if not isinstance(token, str) or not token.strip() or not token.isprintable():
+            raise CredentialException("InvalidTokenResponse", "Credential provider did not return a valid Bearer token")
         self._oidc_token = token
 
         queries = {CLOUD_ACCOUNT_ROLE_EXTERNAL_ID: self.role_arn}
         if self._duration_seconds is not None:
             queries[CLOUD_ACCOUNT_ROLE_DURATION_SECONDS] = str(self._duration_seconds)
 
-        parsed = urlparse(self.developer_api_endpoint)
-        protocol = parsed.scheme or "https"
-        endpoint = parsed.netloc or self.developer_api_endpoint
-        url = RequestUtil.compose_url(endpoint, self.developer_api_path, queries, protocol)
+        url = RequestUtil.compose_url(endpoint, self.developer_api_path, queries, "https")
 
         headers = {
             HttpConstants.AUTHORIZATION_HEADER: [f"{HttpConstants.BEARER}{HttpConstants.SPACE}{token}"],
@@ -205,39 +246,17 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
 
         http_request = HttpRequest.builder().http_method(HttpMethod.GET).url(url).headers(headers).build()
 
-        http_response = client.send(http_request)
-        response_body = http_response.body
-
-        if http_response.status_code != 200:
-            raise CredentialException(
-                error_message=f"PAM Developer API returned HTTP {http_response.status_code}: {response_body}."
-            )
-
+        response = client.send(http_request)
+        data, access_credential, sts_token = read_sts(
+            response, token, AWS_STS_TOKEN,
+            (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, AWS_EXPIRATION),
+        )
         try:
-            response_map = json.loads(response_body, parse_float=Decimal)
-        except (json.JSONDecodeError, TypeError) as exc:
-            raise CredentialException(
-                error_message=f"Error retrieving credentials from PAM result: {response_body}."
-            ) from exc
-
-        if not response_map or CLOUD_ACCOUNT_ROLE_ACCESS_CREDENTIAL not in response_map:
-            raise CredentialException(error_message=f"Error retrieving credentials from PAM result: {response_body}.")
-
-        access_credential = response_map[CLOUD_ACCOUNT_ROLE_ACCESS_CREDENTIAL]
-        if not access_credential or AWS_STS_TOKEN not in access_credential:
-            raise CredentialException(error_message=f"Error retrieving credentials from PAM result: {response_body}.")
-
-        sts_token = access_credential[AWS_STS_TOKEN]
-        if (
-            AWS_ACCESS_KEY_ID not in sts_token
-            or AWS_SECRET_ACCESS_KEY not in sts_token
-            or AWS_SESSION_TOKEN not in sts_token
-            or AWS_EXPIRATION not in sts_token
-        ):
-            raise CredentialException(error_message=f"Error retrieving credentials from PAM result: {response_body}.")
-
-        expiration_str = sts_token[AWS_EXPIRATION]
-        expiration_datetime = RequestUtil.get_pam_sts_expiration(expiration_str, access_credential)
+            expiration_datetime = RequestUtil.get_pam_sts_expiration(sts_token[AWS_EXPIRATION], access_credential)
+        except (CredentialException, TypeError, ValueError, OverflowError):
+            expiration_datetime = None
+        if expiration_datetime is None:
+            raise invalid_response(response, "Invalid STS expiration", token, data, code="InvalidExpiration")
 
         credential = AwsSessionCredentials(
             access_key_id=sts_token[AWS_ACCESS_KEY_ID],
@@ -246,6 +265,11 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
             expiration=expiration_datetime,
         )
 
-        result = RefreshResult.from_expiration(credential, datetime.now(timezone.utc), expiration_datetime)
+        now = datetime.now(timezone.utc)
+        if expiration_datetime <= now:
+            raise invalid_response(
+                response, "PAM returned an expired credential", token, data, code="ExpiredCredential",
+            )
+        result = RefreshResult.from_expiration(credential, now, expiration_datetime)
         self._expiration = expiration_datetime
         return result

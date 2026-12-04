@@ -3,7 +3,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
-[![Version](https://img.shields.io/badge/version-0.0.2b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
+[![Version](https://img.shields.io/badge/version-0.0.3b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
 
 [简体中文](README_zh.md) | English
 
@@ -11,7 +11,7 @@ Python SDK for IDaaS (Identity as a Service) AKless AWS Adapter — Enables AK-f
 
 ## STS session duration
 
-Publish `cloud-idaas-core 0.0.6b0` before this adapter. To run prefetch on the calling thread, pass `async_credential_update_enabled=False` to the provider or factory.
+This adapter requires `cloud-idaas-core` 0.0.7b0 or later. To run prefetch on the calling thread, pass `async_credential_update_enabled=False` to the provider or factory.
 
 The provider constructor and credential factory methods accept the optional keyword `duration_seconds` (900 to 43200). Omitting it leaves the requested duration up to PAM. The provider uses the expiration returned by PAM to start background prefetch at two thirds of the remaining lifetime and synchronous refresh at four fifths.
 
@@ -39,10 +39,9 @@ The provider constructor and credential factory methods accept the optional keyw
 
 ## Requirements
 
-- Python >= 3.9
-- Dependencies:
-  - cloud-idaas-core >= 0.0.6b0
-  - boto3 >= 1.26.0 (optional, required only for `get_boto3_session()`)
+- Python 3.9 or newer for STS credentials via `resolve_credentials()`.
+- Python 3.10 or newer with the `[boto3]` extra for `get_boto3_session()` and automatic refresh in AWS clients.
+- `cloud-idaas-core>=0.0.7b0`.
 
 ## Installation
 
@@ -50,15 +49,17 @@ The provider constructor and credential factory methods accept the optional keyw
 # Basic installation (resolve_credentials() only)
 pip install cloud-idaas-akless-aws-adapter
 
-# With boto3 support (for get_boto3_session())
-pip install cloud-idaas-akless-aws-adapter[boto3]
+# With boto3 support (Python 3.10+)
+pip install "cloud-idaas-akless-aws-adapter[boto3]"
 ```
+
+PAM failures expose `error_code`, `request_id` and `status_code` when available. Credential values are redacted from the diagnostic message. Use `stale_value_behavior` to select the refresh policy. `LENIENT` is the default; it can reuse a cached credential only before its expiration.
 
 ## Prerequisites
 
 This SDK depends on [cloud-idaas-core](https://pypi.org/project/cloud-idaas-core/). You need to complete the IDaaS Core SDK initialization before using this adapter.
 
-1. Install and configure `cloud-idaas-core`, refer to [cloud-idaas-core README](https://github.com/aliyunidaas-lab/idaas-python-core-sdk/blob/main/README.md) for details.
+1. Install and configure `cloud-idaas-core`, refer to [cloud-idaas-core README](https://github.com/cloud-idaas/idaas-python-core-sdk/blob/main/README.md) for details.
 
 2. In the configuration file, set the `scope` to the IDaaS built-in scope for PAM:
 
@@ -93,13 +94,14 @@ provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
     duration_seconds=1800,
 )
 
-# 3. Create a boto3 session and use any AWS service
-session = provider.get_boto3_session(region_name="us-east-1")
-s3 = session.client("s3")
-print(s3.list_buckets())
+# 3. Resolve STS credentials
+credentials = provider.resolve_credentials()
+print(f"STS expiration {credentials.expiration}")
 ```
 
 ## Usage Examples
+
+Examples that create a boto3 session require Python 3.10 or newer and the `[boto3]` extra.
 
 ### Amazon S3
 
@@ -156,7 +158,10 @@ for table in response["TableNames"]:
 For scenarios where you need raw credentials without boto3:
 
 ```python
+from cloud_idaas.core import IDaaSCredentialProviderFactory
 from cloud_idaas.adapter.aws.pam import IDaaSPamAklessCredentialFactory
+
+IDaaSCredentialProviderFactory.init()
 
 provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
     role_arn="your-role-arn",
@@ -165,16 +170,17 @@ provider = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
 
 # Get raw credentials
 creds = provider.resolve_credentials()
-print(f"AccessKeyId: {creds.access_key_id}")
-print(f"SecretAccessKey: {creds.secret_access_key}")
-print(f"SessionToken: {creds.session_token}")
+print(f"STS credentials obtained {bool(creds.access_key_id)}")
 print(f"Expiration: {creds.expiration}")
 ```
 
 ### Using Context Manager
 
 ```python
+from cloud_idaas.core import IDaaSCredentialProviderFactory
 from cloud_idaas.adapter.aws.pam import IDaaSPamAklessCredentialFactory
+
+IDaaSCredentialProviderFactory.init()
 
 with IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
     role_arn="your-role-arn",
@@ -190,12 +196,16 @@ with IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
 If you need to customize the endpoint, timeouts, or provide your own OIDC Token provider, use the constructor directly:
 
 ```python
+from cloud_idaas.core import IDaaSCredentialProviderFactory
 from cloud_idaas.adapter.aws.pam import IDaaSPamAwsCredentialsProvider
+
+IDaaSCredentialProviderFactory.init()
+oidc_token_provider = IDaaSCredentialProviderFactory.get_idaas_credential_provider()
 
 provider = IDaaSPamAwsCredentialsProvider(
     developer_api_endpoint="https://your-pam-endpoint.example.com",
     idaas_instance_id="your-instance-id",
-    oidc_token_provider=oidc_token_provider,  # from Core SDK
+    oidc_token_provider=oidc_token_provider,
     role_arn="your-role-arn",
     connect_timeout=3000,
     read_timeout=8000,
@@ -234,7 +244,7 @@ Core credentials provider. Obtains AWS STS temporary credentials from the PAM De
 | Method | Return Type | Description |
 |--------|-------------|-------------|
 | `resolve_credentials()` | `AwsSessionCredentials` | Returns cached credentials (includes `access_key_id`, `secret_access_key`, `session_token`, `expiration`), auto-refreshes if expired |
-| `get_boto3_session(**kwargs)` | `boto3.Session` | Creates a boto3 session with current credentials (static snapshot, does not auto-refresh) |
+| `get_boto3_session(**kwargs)` | `boto3.Session` | Creates a boto3 session whose clients refresh PAM credentials |
 | `close()` | None | Releases resources |
 
 ### AwsSessionCredentials
@@ -252,6 +262,10 @@ Frozen dataclass returned by `resolve_credentials()`.
 
 - **Email**: cloudidaas@list.alibaba-inc.com
 - **Issues**: Please submit an Issue for questions or suggestions
+
+## Maintainers
+
+See [Releasing](RELEASING.md) for the GitHub and PyPI release steps.
 
 ## License
 

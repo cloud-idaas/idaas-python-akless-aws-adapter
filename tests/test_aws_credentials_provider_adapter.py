@@ -1,7 +1,14 @@
 """Tests for IDaaSPamAwsCredentialsProvider — resolve_credentials, get_boto3_session, close."""
 
-from unittest.mock import MagicMock, patch
+import sys
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import pytest
+
+from cloud_idaas.adapter.aws.pam import credentials_provider
 from cloud_idaas.adapter.aws.pam.credentials_provider import (
     AwsSessionCredentials,
     IDaaSPamAwsCredentialsProvider,
@@ -52,14 +59,51 @@ class TestResolveCredentials:
 
         assert credentials.expiration is None
 
-    @patch("boto3.Session")
-    def test_get_boto3_session_creates_session_with_credentials(self, mock_session_cls, mock_credential_model):
+    def test_boto3_session_reports_python_310_minimum(self, mock_credential_model, monkeypatch):
         provider = _build_provider_with_mock_credential(mock_credential_model)
-        provider.get_boto3_session(region_name="us-east-1")
+        monkeypatch.setattr(credentials_provider, "sys", SimpleNamespace(version_info=(3, 9)))
 
-        mock_session_cls.assert_called_once_with(
-            aws_access_key_id=SAMPLE_ACCESS_KEY_ID,
-            aws_secret_access_key=SAMPLE_SECRET_ACCESS_KEY,
-            aws_session_token=SAMPLE_SESSION_TOKEN,
-            region_name="us-east-1",
-        )
+        with pytest.raises(ImportError, match=r"requires Python 3\.10 or newer.*resolve_credentials"):
+            provider.get_boto3_session()
+
+        provider._cached_result_supplier.get.assert_not_called()
+
+    @pytest.mark.skipif(sys.version_info < (3, 10), reason="The boto3 extra requires Python 3.10 or newer")
+    def test_existing_boto3_client_refreshes_session_credentials(self, mock_credential_model):
+        pytest.importorskip("boto3")
+        first = replace(mock_credential_model, expiration=datetime.now(timezone.utc) + timedelta(seconds=60))
+        second = replace(mock_credential_model, access_key_id="rotated-key", session_token="rotated-token")
+        provider = _build_provider_with_mock_credential(first)
+        supplier = provider._cached_result_supplier
+        supplier.get.side_effect = [first, second]
+        session = provider.get_boto3_session(region_name="us-east-1")
+        client = session.client("sts")
+        try:
+            supplier.get.assert_not_called()
+            credentials = client._request_signer._credentials
+            assert credentials.get_frozen_credentials().access_key == SAMPLE_ACCESS_KEY_ID
+            refreshed = credentials.get_frozen_credentials()
+            assert (refreshed.access_key, refreshed.token) == ("rotated-key", "rotated-token")
+        finally:
+            close = getattr(client, "close", None)
+            if close is not None:
+                close()
+        assert supplier.get.call_count == 2
+        assert SAMPLE_SECRET_ACCESS_KEY not in repr(first)
+
+    @pytest.mark.skipif(sys.version_info < (3, 10), reason="The boto3 extra requires Python 3.10 or newer")
+    def test_explicit_boto3_profile_is_applied_before_resolver(self, mock_credential_model, monkeypatch, tmp_path):
+        pytest.importorskip("boto3")
+        config = tmp_path / "config"
+        config.write_text("[profile selected]\nregion = us-west-2\n", encoding="utf-8")
+        monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+        monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
+        monkeypatch.setenv("AWS_PROFILE", "missing")
+        monkeypatch.setenv("AWS_DEFAULT_PROFILE", "missing")
+        provider = _build_provider_with_mock_credential(mock_credential_model)
+
+        session = provider.get_boto3_session(profile_name="selected")
+
+        assert session.profile_name == "selected"
+        assert session.region_name == "us-west-2"
+        assert session.get_credentials().get_frozen_credentials().access_key == SAMPLE_ACCESS_KEY_ID

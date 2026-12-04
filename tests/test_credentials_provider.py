@@ -2,13 +2,13 @@
 
 import json
 from datetime import datetime, timedelta, timezone
-from urllib.parse import parse_qs, urlsplit
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from cloud_idaas.adapter.aws.pam.credentials_provider import IDaaSPamAwsCredentialsProvider
-from cloud_idaas.core import CredentialException
+from cloud_idaas.core import ClientException, CredentialException, ServerException
 from cloud_idaas.core.http.http_response import HttpResponse
 from tests.conftest import (
     SAMPLE_ACCESS_KEY_ID,
@@ -82,7 +82,7 @@ def test_already_expired_pam_response_is_rejected(sample_sts_response):
     sample_sts_response["cloudAccountRoleAccessCredential"]["awsStsToken"]["expiration"] = "2000-01-01T00:00:00Z"
     client = MagicMock()
     client.send.return_value = MagicMock(status_code=200, body=json.dumps(sample_sts_response))
-    with pytest.raises(ValueError, match="expired"):
+    with pytest.raises(CredentialException, match="expired"):
         provider._get_new_session_credentials(client)
     assert provider.expiration is None
 
@@ -232,7 +232,7 @@ class TestCredentialsProviderErrorPaths:
         mock_client = MagicMock()
         mock_client.send.return_value = _make_http_response(403, "Forbidden")
 
-        with pytest.raises(CredentialException, match="HTTP 403"):
+        with pytest.raises(ClientException, match="HTTP_403"):
             provider._get_new_session_credentials(mock_client)
 
     def test_http_500_error_raises_credential_exception(self, mock_oidc_token_provider):
@@ -240,7 +240,7 @@ class TestCredentialsProviderErrorPaths:
         mock_client = MagicMock()
         mock_client.send.return_value = _make_http_response(500, "Internal Server Error")
 
-        with pytest.raises(CredentialException, match="HTTP 500"):
+        with pytest.raises(ServerException, match="HTTP_500"):
             provider._get_new_session_credentials(mock_client)
 
     def test_missing_top_level_key_raises_credential_exception(self, mock_oidc_token_provider):
@@ -361,3 +361,137 @@ class TestCredentialsProviderProperties:
     def test_close_does_not_raise(self):
         provider = _build_provider()
         provider.close()
+
+
+def test_plain_text_gateway_error_preserves_metadata_without_body(monkeypatch):
+    from cloud_idaas.adapter.aws.pam._pam_response import PamHttpClient
+
+    provider = _build_provider()
+    client = PamHttpClient()
+    raw_response = MagicMock(
+        status=502,
+        headers={"X-Acs-RequestId": "req-text-failure", "Content-Type": "text/plain; charset=utf-8"},
+        data=b"synthetic opaque response",
+    )
+    monkeypatch.setattr(client._http, "request", MagicMock(return_value=raw_response))
+    provider._http_client = client
+
+    with pytest.raises(ServerException) as caught:
+        provider.resolve_credentials()
+
+    error = caught.value
+    assert (error.status_code, error.error_code, error.request_id) == (
+        502, "HTTP_502", "req-text-failure",
+    )
+    assert "synthetic opaque response" not in str(error)
+    assert error.cause is error.__cause__ is error.__context__ is None
+
+
+@pytest.mark.parametrize("status,exception_type", [(403, ClientException), (503, ServerException)])
+def test_public_error_preserves_service_diagnostics(status, exception_type, monkeypatch):
+    from cloud_idaas.adapter.aws.pam._pam_response import PamHttpClient
+
+    provider = _build_provider()
+    client = PamHttpClient()
+    raw_response = MagicMock(
+        status=status, headers={"X-Acs-RequestId": "req-role-failure"},
+        data=json.dumps({
+            "errorCode": "RoleUnavailable",
+            "errorDescription": "Cloud role temporarily unavailable, tmpSecretKey=offline-example",
+        }).encode(),
+    )
+    monkeypatch.setattr(client._http, "request", MagicMock(return_value=raw_response))
+    provider._http_client = client
+    with pytest.raises(exception_type) as caught:
+        provider.resolve_credentials()
+    error = caught.value
+    assert (error.status_code, error.error_code, error.request_id) == (
+        status, "RoleUnavailable", "req-role-failure",
+    )
+    assert "Cloud role temporarily unavailable" in error.error_message
+    assert "offline-example" not in error.error_message
+    assert error.cause is error.__cause__ is error.__context__ is None
+
+
+def test_invalid_credential_keeps_body_request_id_and_omits_response(sample_sts_response):
+    provider = _build_provider()
+    client = MagicMock()
+    sample_sts_response["requestId"] = "req-invalid-credential"
+    credential = sample_sts_response["cloudAccountRoleAccessCredential"]
+    vendor_sts = next(value for value in credential.values() if isinstance(value, dict))
+    vendor_sts["expiration"] = "invalid"
+    vendor_sts["extra"] = "offline-private-response"
+    client.send.return_value = MagicMock(status_code=200, body=json.dumps(sample_sts_response))
+    with pytest.raises(CredentialException) as caught:
+        provider._get_new_session_credentials(client)
+    error = caught.value
+    assert (error.status_code, error.error_code, error.request_id) == (
+        200, "InvalidExpiration", "req-invalid-credential",
+    )
+    assert "offline-private-response" not in str(error)
+
+
+def test_factory_accepts_explicit_config_and_strict_refresh(monkeypatch):
+    from cloud_idaas.adapter.aws.pam.credential_factory import IDaaSPamAklessCredentialFactory
+    from cloud_idaas.core import IDaaSCredentialProviderFactory
+    from cloud_idaas.core.cache import StaleValueBehavior
+
+    factory_reads = MagicMock(side_effect=AssertionError("unexpected use of global configuration"))
+    for getter in ("get_developer_api_endpoint", "get_idaas_instance_id", "get_idaas_credential_provider"):
+        monkeypatch.setattr(IDaaSCredentialProviderFactory, getter, factory_reads)
+    source = MagicMock()
+    create = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider
+    with pytest.raises(ValueError, match="HTTPS"):
+        create(
+            "role", developer_api_endpoint="http://pam.example.com",
+            idaas_instance_id="test-instance", oidc_token_provider=source,
+        )
+    provider = create(
+        "role", developer_api_endpoint="https://pam.example.com",
+        idaas_instance_id="test-instance", oidc_token_provider=source,
+        stale_value_behavior=StaleValueBehavior.STRICT,
+    )
+    supplier = provider.get_cached_result_supplier()
+    assert supplier._stale_value_behavior is StaleValueBehavior.STRICT
+    assert supplier._share_refresh
+    factory_reads.assert_not_called()
+    source.get_oidc_token.assert_not_called()
+
+
+def test_concurrent_refresh_failure_is_shared_with_diagnostics(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from cloud_idaas.core import CacheException
+    from cloud_idaas.core.cache import cached_result_supplier
+
+    entered = Event()
+    joined = Event()
+    actual_wait = cached_result_supplier.wait
+    source_failure = ServerException("PamUnavailable", "PAM temporarily unavailable", "request-concurrent", 503)
+
+    def tracked_wait(*args, **kwargs):
+        joined.set()
+        return actual_wait(*args, **kwargs)
+
+    def refresh():
+        entered.set()
+        if not joined.wait(5):
+            raise AssertionError("the second caller did not join the refresh")
+        raise CacheException(cause=source_failure)
+
+    monkeypatch.setattr(cached_result_supplier, "wait", tracked_wait)
+    with _build_provider() as provider:
+        supplier = provider.get_cached_result_supplier()
+        supplier._value_supplier = MagicMock(side_effect=refresh)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(provider.resolve_credentials)
+            assert entered.wait(5)
+            second = executor.submit(provider.resolve_credentials)
+            results = [call.exception(timeout=5) for call in (first, second)]
+        supplier._value_supplier.assert_called_once()
+    assert results[0] is not results[1]
+    for error in results:
+        assert isinstance(error, ServerException)
+        assert (error.status_code, error.error_code, error.request_id) == (503, "PamUnavailable", "request-concurrent")
+        assert error.cause is error.__cause__ is error.__context__ is None

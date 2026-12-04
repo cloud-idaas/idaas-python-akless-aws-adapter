@@ -7,17 +7,13 @@ with a single call.
 from typing import Optional
 
 from cloud_idaas.adapter.aws.pam.credentials_provider import IDaaSPamAwsCredentialsProvider
+from cloud_idaas.core.cache import StaleValueBehavior
 from cloud_idaas.core.factory.idaas_credential_provider_factory import IDaaSCredentialProviderFactory
+from cloud_idaas.core.provider.oidc_token_provider import OidcTokenProvider
 
 
 class IDaaSPamAklessCredentialFactory:
-    """IDaaS PAM AKless credential factory for AWS.
-
-    Provides a convenient static factory method that automatically obtains the
-    OIDC Token Provider, Developer API Endpoint, and IDaaS Instance ID from
-    ``IDaaSCredentialProviderFactory``, enabling one-line creation of
-    AWS credentials providers.
-    """
+    """Create AWS credential providers with optional Core SDK defaults."""
 
     @staticmethod
     def get_aws_credentials_provider(
@@ -25,22 +21,31 @@ class IDaaSPamAklessCredentialFactory:
         *,
         duration_seconds: Optional[int] = None,
         async_credential_update_enabled: bool = True,
+        stale_value_behavior: StaleValueBehavior = StaleValueBehavior.LENIENT,
+        developer_api_endpoint: Optional[str] = None,
+        idaas_instance_id: Optional[str] = None,
+        oidc_token_provider: Optional[OidcTokenProvider] = None,
     ) -> IDaaSPamAwsCredentialsProvider:
-        """Create an AWS credentials provider using Core SDK Factory configuration.
+        """Create an AWS credentials provider for the given cloud role ARN.
 
-        Args:
-            role_arn: Cloud Account Role ARN.
-            duration_seconds: Requested STS validity (900–43200 seconds). None uses the PAM default.
-            async_credential_update_enabled: Prefetch in the background when true (the default).
-
-        Returns:
-            An ``IDaaSPamAwsCredentialsProvider`` instance.
+        Omitted endpoint, instance ID, and token provider come from the
+        initialized Core SDK factory. Omitting the requested STS duration uses
+        the PAM default. Set ``async_credential_update_enabled=False`` to run
+        prefetch on the calling thread and use ``stale_value_behavior`` to control
+        cache reuse after a refresh failure.
         """
+        if developer_api_endpoint is None:
+            developer_api_endpoint = IDaaSCredentialProviderFactory.get_developer_api_endpoint()
+        if idaas_instance_id is None:
+            idaas_instance_id = IDaaSCredentialProviderFactory.get_idaas_instance_id()
+        if oidc_token_provider is None:
+            oidc_token_provider = IDaaSCredentialProviderFactory.get_idaas_credential_provider()
         return IDaaSPamAwsCredentialsProvider(
-            oidc_token_provider=IDaaSCredentialProviderFactory.get_idaas_credential_provider(),
-            developer_api_endpoint=IDaaSCredentialProviderFactory.get_developer_api_endpoint(),
-            idaas_instance_id=IDaaSCredentialProviderFactory.get_idaas_instance_id(),
+            oidc_token_provider=oidc_token_provider,
+            developer_api_endpoint=developer_api_endpoint,
+            idaas_instance_id=idaas_instance_id,
             role_arn=role_arn,
             duration_seconds=duration_seconds,
             async_credential_update_enabled=async_credential_update_enabled,
+            stale_value_behavior=stale_value_behavior,
         )

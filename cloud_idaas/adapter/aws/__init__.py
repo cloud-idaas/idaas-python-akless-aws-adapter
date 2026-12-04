@@ -16,7 +16,7 @@ __all__ = [
 from importlib import metadata  # isort: skip
 
 try:
-    __version__ = metadata.version(__package__)
+    __version__ = metadata.version("cloud-idaas-akless-aws-adapter")
 except metadata.PackageNotFoundError:
     __version__ = ""
 del metadata
