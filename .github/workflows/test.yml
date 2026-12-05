@@ -20,9 +20,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Resolve minimum Core version
+        if: matrix.python-version == '3.9'
+        run: |
+          python -m pip install tomli packaging
+          python - <<'PYTHON'
+          from pathlib import Path
+          from packaging.requirements import Requirement
+          from packaging.utils import canonicalize_name
+          from packaging.version import Version
+          import os
+          import tomli
+
+          project = tomli.loads(Path("pyproject.toml").read_text())["project"]
+          matches = [r for r in map(Requirement, project["dependencies"]) if canonicalize_name(r.name) == "cloud-idaas-core"]
+          if len(matches) != 1:
+              raise SystemExit("Expected one cloud-idaas-core dependency in pyproject.toml")
+          core = matches[0]
+          bounds = [Version(s.version) for s in core.specifier if s.operator in {">=", "~=", "=="} and "*" not in s.version]
+          if not bounds or max(bounds) not in core.specifier:
+              raise SystemExit(f"Cannot determine an installable minimum for {core}")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"CORE_PIN={core.name}=={max(bounds)}", file=env)
+          PYTHON
       - name: Install base adapter on Python 3.9
         if: matrix.python-version == '3.9'
-        run: python -m pip install ".[dev]" "cloud-idaas-core==0.0.7b0"
+        run: python -m pip install ".[dev]" "$CORE_PIN"
       - name: Install adapter with boto3 on Python 3.11
         if: matrix.python-version == '3.11'
         run: |

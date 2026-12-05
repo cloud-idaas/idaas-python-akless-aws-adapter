@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cloud-idaas-akless-aws-adapter"
-version = "0.0.3b0"
+version = "0.0.4b0"
 description = "Python SDK for IDaaS (Identity as a Service) AKless Adapter - Enables AK-free authentication for AWS services"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -27,7 +27,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "cloud-idaas-core>=0.0.7b0",
+    "cloud-idaas-core>=0.0.8b0,<0.0.9",
 ]
 
 [project.optional-dependencies]
@@ -42,7 +42,6 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["cloud_idaas*"]
-exclude = ["tests*", "samples*", ".venv*", "ENV*", "build*", "dist*", ".github*", ".vscode*", ".ruff_cache*", "*.egg-info*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -13,6 +13,7 @@ from cloud_idaas.adapter.aws.pam.credentials_provider import (
     AwsSessionCredentials,
     IDaaSPamAwsCredentialsProvider,
 )
+from cloud_idaas.core import CredentialException
 from tests.conftest import (
     SAMPLE_ACCESS_KEY_ID,
     SAMPLE_EXPIRATION_DATETIME,
@@ -90,6 +91,20 @@ class TestResolveCredentials:
                 close()
         assert supplier.get.call_count == 2
         assert SAMPLE_SECRET_ACCESS_KEY not in repr(first)
+
+    @pytest.mark.skipif(sys.version_info < (3, 10), reason="The boto3 extra requires Python 3.10 or newer")
+    def test_expired_snapshot_rejected_during_signing(self, mock_credential_model):
+        pytest.importorskip("boto3")
+        expired = replace(mock_credential_model, expiration=datetime.now(timezone.utc) - timedelta(seconds=1))
+        provider = _build_provider_with_mock_credential(expired)
+        client = provider.get_boto3_session(region_name="us-east-1").client("sts")
+        try:
+            with pytest.raises(CredentialException) as caught:
+                client.generate_presigned_url("get_caller_identity")
+            assert caught.value.error_code == "ExpiredCredential"
+        finally:
+            client.close()
+            provider.close()
 
     @pytest.mark.skipif(sys.version_info < (3, 10), reason="The boto3 extra requires Python 3.10 or newer")
     def test_explicit_boto3_profile_is_applied_before_resolver(self, mock_credential_model, monkeypatch, tmp_path):

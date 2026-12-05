@@ -10,6 +10,9 @@ for AWS STS credential retrieval.
 CLOUD_ACCOUNT_ROLE_ACCESS_CREDENTIAL = "cloudAccountRoleAccessCredential"
 """Top-level key for the cloud account role access credential in the response JSON."""
 
+AWS_VENDOR = "aws"
+"""Core 校验云凭据时使用的 AWS 标识。"""
+
 AWS_STS_TOKEN = "awsStsToken"
 """Key for the AWS STS Token object within the credential structure."""
 
@@ -24,6 +27,9 @@ AWS_SESSION_TOKEN = "sessionToken"
 
 AWS_EXPIRATION = "expiration"
 """Key for the expiration time in the STS Token."""
+
+ACCESS_CREDENTIAL_EXPIRES_AT = "accessCredentialExpiresAt"
+"""PAM 响应中云角色凭据的外层到期时间字段。"""
 
 # --- Request Constants ---
 # PAM Developer API request constants

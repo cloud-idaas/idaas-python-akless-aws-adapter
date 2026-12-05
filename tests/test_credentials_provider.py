@@ -82,8 +82,9 @@ def test_already_expired_pam_response_is_rejected(sample_sts_response):
     sample_sts_response["cloudAccountRoleAccessCredential"]["awsStsToken"]["expiration"] = "2000-01-01T00:00:00Z"
     client = MagicMock()
     client.send.return_value = MagicMock(status_code=200, body=json.dumps(sample_sts_response))
-    with pytest.raises(CredentialException, match="expired"):
+    with pytest.raises(CredentialException, match="expired") as caught:
         provider._get_new_session_credentials(client)
+    assert caught.value.error_code == "ExpiredCredential"
     assert provider.expiration is None
 
 
@@ -232,7 +233,7 @@ class TestCredentialsProviderErrorPaths:
         mock_client = MagicMock()
         mock_client.send.return_value = _make_http_response(403, "Forbidden")
 
-        with pytest.raises(ClientException, match="HTTP_403"):
+        with pytest.raises(ClientException, match="403"):
             provider._get_new_session_credentials(mock_client)
 
     def test_http_500_error_raises_credential_exception(self, mock_oidc_token_provider):
@@ -240,7 +241,7 @@ class TestCredentialsProviderErrorPaths:
         mock_client = MagicMock()
         mock_client.send.return_value = _make_http_response(500, "Internal Server Error")
 
-        with pytest.raises(ServerException, match="HTTP_500"):
+        with pytest.raises(ServerException, match="500"):
             provider._get_new_session_credentials(mock_client)
 
     def test_missing_top_level_key_raises_credential_exception(self, mock_oidc_token_provider):
@@ -381,10 +382,13 @@ def test_plain_text_gateway_error_preserves_metadata_without_body(monkeypatch):
 
     error = caught.value
     assert (error.status_code, error.error_code, error.request_id) == (
-        502, "HTTP_502", "req-text-failure",
+        502,
+        "HTTP_502",
+        "req-text-failure",
     )
     assert "synthetic opaque response" not in str(error)
-    assert error.cause is error.__cause__ is error.__context__ is None
+    assert error.cause is error.__cause__
+    assert error.__context__ is None
 
 
 @pytest.mark.parametrize("status,exception_type", [(403, ClientException), (503, ServerException)])
@@ -394,11 +398,14 @@ def test_public_error_preserves_service_diagnostics(status, exception_type, monk
     provider = _build_provider()
     client = PamHttpClient()
     raw_response = MagicMock(
-        status=status, headers={"X-Acs-RequestId": "req-role-failure"},
-        data=json.dumps({
-            "errorCode": "RoleUnavailable",
-            "errorDescription": "Cloud role temporarily unavailable, tmpSecretKey=offline-example",
-        }).encode(),
+        status=status,
+        headers={"X-Acs-RequestId": "req-role-failure"},
+        data=json.dumps(
+            {
+                "errorCode": "RoleUnavailable",
+                "errorDescription": "Cloud role temporarily unavailable, tmpSecretKey=offline-example",
+            }
+        ).encode(),
     )
     monkeypatch.setattr(client._http, "request", MagicMock(return_value=raw_response))
     provider._http_client = client
@@ -406,11 +413,14 @@ def test_public_error_preserves_service_diagnostics(status, exception_type, monk
         provider.resolve_credentials()
     error = caught.value
     assert (error.status_code, error.error_code, error.request_id) == (
-        status, "RoleUnavailable", "req-role-failure",
+        status,
+        "RoleUnavailable",
+        "req-role-failure",
     )
     assert "Cloud role temporarily unavailable" in error.error_message
     assert "offline-example" not in error.error_message
-    assert error.cause is error.__cause__ is error.__context__ is None
+    assert error.cause is error.__cause__
+    assert error.__context__ is None
 
 
 def test_invalid_credential_keeps_body_request_id_and_omits_response(sample_sts_response):
@@ -426,7 +436,9 @@ def test_invalid_credential_keeps_body_request_id_and_omits_response(sample_sts_
         provider._get_new_session_credentials(client)
     error = caught.value
     assert (error.status_code, error.error_code, error.request_id) == (
-        200, "InvalidExpiration", "req-invalid-credential",
+        200,
+        "InvalidExpiration",
+        "req-invalid-credential",
     )
     assert "offline-private-response" not in str(error)
 
@@ -443,12 +455,16 @@ def test_factory_accepts_explicit_config_and_strict_refresh(monkeypatch):
     create = IDaaSPamAklessCredentialFactory.get_aws_credentials_provider
     with pytest.raises(ValueError, match="HTTPS"):
         create(
-            "role", developer_api_endpoint="http://pam.example.com",
-            idaas_instance_id="test-instance", oidc_token_provider=source,
+            "role",
+            developer_api_endpoint="http://pam.example.com",
+            idaas_instance_id="test-instance",
+            oidc_token_provider=source,
         )
     provider = create(
-        "role", developer_api_endpoint="https://pam.example.com",
-        idaas_instance_id="test-instance", oidc_token_provider=source,
+        "role",
+        developer_api_endpoint="https://pam.example.com",
+        idaas_instance_id="test-instance",
+        oidc_token_provider=source,
         stale_value_behavior=StaleValueBehavior.STRICT,
     )
     supplier = provider.get_cached_result_supplier()
@@ -494,4 +510,18 @@ def test_concurrent_refresh_failure_is_shared_with_diagnostics(monkeypatch):
     for error in results:
         assert isinstance(error, ServerException)
         assert (error.status_code, error.error_code, error.request_id) == (503, "PamUnavailable", "request-concurrent")
-        assert error.cause is error.__cause__ is error.__context__ is None
+        assert error.cause is error.__cause__
+        assert error.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "code,expected",
+    [("<html>Bad Gateway</html>", "HTTP_502"), (502, "502"), ("Role.Error-1", "Role.Error-1")],
+)
+def test_public_error_code_and_request_id_have_separate_validation(code, expected):
+    provider = _build_provider()
+    provider._http_client = MagicMock()
+    provider._http_client.send.return_value = HttpResponse(502, json.dumps({"Code": code, "requestId": "reqpre_abc"}))
+    with pytest.raises(ServerException) as caught:
+        provider.resolve_credentials()
+    assert (caught.value.error_code, caught.value.request_id) == (expected, "reqpre_abc")

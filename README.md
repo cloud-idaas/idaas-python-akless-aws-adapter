@@ -3,7 +3,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
-[![Version](https://img.shields.io/badge/version-0.0.3b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
+[![Version](https://img.shields.io/badge/version-0.0.4b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
 
 [简体中文](README_zh.md) | English
 
@@ -11,7 +11,7 @@ Python SDK for IDaaS (Identity as a Service) AKless AWS Adapter — Enables AK-f
 
 ## STS session duration
 
-This adapter requires `cloud-idaas-core` 0.0.7b0 or later. To run prefetch on the calling thread, pass `async_credential_update_enabled=False` to the provider or factory.
+This adapter requires `cloud-idaas-core>=0.0.8b0,<0.0.9`. To run prefetch on the calling thread, pass `async_credential_update_enabled=False` to the provider or factory.
 
 The provider constructor and credential factory methods accept the optional keyword `duration_seconds` (900 to 43200). Omitting it leaves the requested duration up to PAM. The provider uses the expiration returned by PAM to start background prefetch at two thirds of the remaining lifetime and synchronous refresh at four fifths.
 
@@ -41,7 +41,7 @@ The provider constructor and credential factory methods accept the optional keyw
 
 - Python 3.9 or newer for STS credentials via `resolve_credentials()`.
 - Python 3.10 or newer with the `[boto3]` extra for `get_boto3_session()` and automatic refresh in AWS clients.
-- `cloud-idaas-core>=0.0.7b0`.
+- `cloud-idaas-core>=0.0.8b0,<0.0.9`.
 
 ## Installation
 
@@ -192,6 +192,14 @@ with IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
 ```
 
 ### Advanced Configuration
+
+The factory inherits Core HTTP settings when it obtains the endpoint, instance ID, or token provider from Core. You can also pass `http_configuration` to either the factory or the provider with `use_https_proxy=True` and `https_proxy` to route PAM HTTPS requests through a proxy. To configure the proxy through the environment, set `IDAAS_USE_HTTPS_PROXY=true` and `HTTPS_PROXY` before creating the client. Providers created through the factory reuse the default Core client’s resolved proxy route. Each provider reuses its connection pool across refreshes. Explicit provider timeouts override the corresponding configured values and use milliseconds.
+
+With a custom Core transport, the factory creates the PAM client from Core configuration and may read the proxy environment again at provider creation. Pass explicit proxy settings for a fixed route. The required Core revision bypasses proxies for instance metadata and does not apply the general `NO_PROXY` list. The factory also inherits the TLS certificate verification setting. Keep verification enabled in production.
+
+### Upgrading to 0.0.4b0
+
+Credential resolution and boto3 signing check the earliest trusted deadline. An expired credential raises `ExpiredCredential`; malformed deadlines raise `InvalidExpiration`. Account for both codes in retry logic. Omitting `accessCredentialExpiresAt` allows the STS expiration to govern. An explicit JSON null is invalid. A supplied `expiredTime` also caps the credential lifetime. If a refresh times out after the cache expires, catch the outer `CredentialException` with code `ExpiredCredential`. The sanitized `ConcurrentOperationException` is available through `__cause__`. Only identifier-like upstream business codes and three-digit HTTP error codes are retained. Other values fall back to a safe category or HTTP status. Use the request ID to correlate logs. The factory inherits Core TLS certificate verification settings, so check production configuration when upgrading.
 
 If you need to customize the endpoint, timeouts, or provide your own OIDC Token provider, use the constructor directly:
 

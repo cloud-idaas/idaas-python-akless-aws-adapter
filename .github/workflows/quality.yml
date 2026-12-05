@@ -1,0 +1,39 @@
+name: Quality
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+concurrency:
+  group: quality-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.9', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install test dependencies
+        run: python -m pip install '.[dev,boto3]' build twine
+      - name: Run tests and coverage
+        run: python -m pytest --cov=cloud_idaas.adapter.aws --cov-branch --cov-report=term-missing
+      - name: Build and check distributions
+        if: matrix.python-version == '3.13'
+        run: |
+          python -m build
+          python -m twine check --strict dist/*
+          python .github/scripts/check_dist.py

@@ -1,0 +1,16 @@
+include CHANGELOG.md
+prune tests
+prune samples
+prune openspec
+prune agent-rules
+prune agent-references
+prune .github
+prune .venv
+prune venv
+prune env
+prune ENV
+prune .pytest_cache
+prune htmlcov
+exclude AGENTS.md
+exclude .coverage
+global-exclude __pycache__ *.py[cod] .DS_Store

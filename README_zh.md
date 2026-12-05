@@ -3,7 +3,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
-[![Version](https://img.shields.io/badge/version-0.0.3b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
+[![Version](https://img.shields.io/badge/version-0.0.4b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
 
 简体中文 | [English](README.md)
 
@@ -11,7 +11,7 @@ IDaaS（身份即服务）AKless AWS 适配器的 Python SDK —— 通过 IDaaS
 
 ## STS 有效期
 
-此适配器要求 `cloud-idaas-core` 0.0.7b0 或更新版本。若要在调用线程执行预取，可向 Provider 或工厂传入 `async_credential_update_enabled=False`。
+此适配器要求 `cloud-idaas-core>=0.0.8b0,<0.0.9`。若要在调用线程执行预取，可向 Provider 或工厂传入 `async_credential_update_enabled=False`。
 
 Provider 构造函数和凭证工厂方法支持可选关键字参数 `duration_seconds`，范围为 900 到 43200 秒。省略该参数时，请求沿用 PAM 的默认有效期。SDK 按响应中的实际剩余寿命计算刷新点，达到 2/3 后取凭证触发后台预取，达到 4/5 后取凭证同步刷新。
 
@@ -41,7 +41,7 @@ Provider 构造函数和凭证工厂方法支持可选关键字参数 `duration_
 
 - Python 3.9 及以上支持通过 `resolve_credentials()` 获取 STS 临时凭据。
 - `get_boto3_session()` 和 AWS 客户端凭据自动轮转需要 Python 3.10 及以上，并安装 `[boto3]` 扩展。
-- 依赖 `cloud-idaas-core>=0.0.7b0`。
+- 依赖 `cloud-idaas-core>=0.0.8b0,<0.0.9`。
 
 ## 安装
 
@@ -192,6 +192,14 @@ with IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
 ```
 
 ### 高级配置
+
+工厂从 Core 获取端点、实例或身份源时，会同时继承 Core 的 HTTP 配置。也可以向工厂或 Provider 传入 `http_configuration`，设置 `use_https_proxy=True` 和 `https_proxy` 来指定 PAM HTTPS 请求的代理。使用环境变量时，请在创建客户端前设置 `IDAAS_USE_HTTPS_PROXY=true` 和 `HTTPS_PROXY`。通过工厂创建的 Provider 复用 Core 默认客户端已解析的代理路由。同一 Provider 的多次刷新复用连接池。显式传入 Provider 的 `connect_timeout` 或 `read_timeout` 优先于配置中的对应值，单位为毫秒。
+
+使用自定义 Core 传输时，工厂从 Core 配置创建 PAM 客户端，可能在创建 Provider 时重新读取代理环境变量。需要固定路由时请显式传入代理配置。当前依赖的 Core 不使用通用 `NO_PROXY` 列表；实例元数据始终直连。工厂也继承 TLS 证书校验设置，生产环境请保持校验开启。
+
+### 升级到 0.0.4b0
+
+`resolve_credentials()` 和 boto3 签名在取证时检查最早的有效期限。已过期会抛出 `ExpiredCredential`；期限格式错误会抛出 `InvalidExpiration`。按错误码处理重试的调用方应区分两者。省略 `accessCredentialExpiresAt` 时可以使用 STS 到期时间，显式传入 JSON null 会触发 `InvalidExpiration`。如果提供了 `expiredTime`，凭证有效期也受它限制。若刷新超时且缓存已过期，捕获外层的 `CredentialException`（错误码 `ExpiredCredential`）；脱敏后的 `ConcurrentOperationException` 可通过 `__cause__` 获取。上游业务错误码仅保留合法标识符或三位 HTTP 错误码，其他值回退为安全分类或 HTTP 状态码，可用请求 ID 关联日志。工厂会继承 Core 的 TLS 证书校验设置，升级时请核对生产配置。
 
 如果需要自定义端点、超时时间或使用自定义的 OIDC Token 提供器，可以直接使用构造函数：
 

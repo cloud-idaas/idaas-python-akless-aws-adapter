@@ -40,6 +40,7 @@ jobs:
           PYTHON
           python -m build
           python -m twine check --strict dist/*
+          python .github/scripts/check_dist.py
 
       - name: Verify installation from the wheel
         run: |
