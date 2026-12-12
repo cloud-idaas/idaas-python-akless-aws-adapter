@@ -28,6 +28,46 @@ def test_legacy_cache_helper_accepts_cache_without_token_reader():
     assert get_cached_credential(cache) is cache.get.return_value
 
 
+@pytest.mark.parametrize(
+    "status, category, code",
+    [(302, CredentialException, "InvalidCredentialResponse"), (503, ServerException, "HTTP_503")],
+)
+def test_unreadable_pam_response_retains_status_and_request_id(monkeypatch, status, category, code):
+    class UnreadableResponse(HttpResponse):
+        @property
+        def body(self):
+            raise RuntimeError("upstream detail")
+
+    response = UnreadableResponse(status, "")
+    response.headers = {"X-Request-Id": "fixture-request"}
+    with _build_provider() as provider:
+        monkeypatch.setattr(provider._owned_transport, "send", MagicMock(return_value=response))
+        with pytest.raises(category) as caught:
+            provider.resolve_credentials()
+
+    assert (caught.value.error_code, caught.value.status_code, caught.value.request_id) == (
+        code, status, "fixture-request",
+    )
+    assert "upstream detail" not in str(caught.value)
+
+
+def test_nested_cache_failure_retains_pam_transport_diagnostics(monkeypatch):
+    upstream = ServerException("UpstreamUnavailable", "PAM request failed", "fixture-request", 503)
+    transport = HttpException("PAM transport failed", cause=upstream)
+    wrapped = CacheException("RefreshFailed", "inner refresh failed", cause=transport)
+    with _build_provider() as provider:
+        cache = provider.get_cached_result_supplier()
+        failure = CacheException("RefreshFailed", "outer refresh failed", cause=wrapped)
+        monkeypatch.setattr(cache, "get", MagicMock(side_effect=failure))
+        with pytest.raises(CredentialException) as caught:
+            provider.resolve_credentials()
+
+    assert caught.value.error_code == "PamTransportError"
+    assert (caught.value.status_code, caught.value.request_id) == (503, "fixture-request")
+    assert isinstance(caught.value.cause, ServerException)
+    assert caught.value.cause.error_code == "UpstreamUnavailable"
+
+
 def _response(provider, body, status=200):
     provider._http_client = MagicMock()
     provider._http_client.send.return_value = HttpResponse(status_code=status, body=json.dumps(body))
