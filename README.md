@@ -3,7 +3,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
-[![Version](https://img.shields.io/badge/version-0.0.4b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
+[![Version](https://img.shields.io/badge/version-0.0.5b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
 
 [简体中文](README_zh.md) | English
 
@@ -11,28 +11,28 @@ Python SDK for IDaaS (Identity as a Service) AKless AWS Adapter — Enables AK-f
 
 ## STS session duration
 
-This adapter requires `cloud-idaas-core>=0.0.8b0,<0.0.9`. To run prefetch on the calling thread, pass `async_credential_update_enabled=False` to the provider or factory.
+This adapter requires `cloud-idaas-core>=0.0.8b0,<=0.0.9b0`. To run prefetch on the calling thread, pass `async_credential_update_enabled=False` to the provider or factory.
 
 The provider constructor and credential factory methods accept the optional keyword `duration_seconds` (900 to 43200). Omitting it leaves the requested duration up to PAM. The provider uses the expiration returned by PAM to start background prefetch at two thirds of the remaining lifetime and synchronous refresh at four fifths.
 
 ## How It Works
 
 ```
-┌──────────┐    OIDC Token    ┌──────────────┐   AWS STS Credentials   ┌─────────────┐
+┌──────────┐ IDaaS Access Token ┌──────────────┐   AWS STS Credentials   ┌─────────────┐
 │  IDaaS   │ ──────────────►  │  PAM          │ ──────────────────────► │  AWS        │
 │  Core    │                  │  Developer    │   (accessKeyId,         │  Service    │
 │  SDK     │                  │  API          │    secretAccessKey,     │  (S3, etc.) │
 └──────────┘                  └──────────────┘    sessionToken)         └─────────────┘
 ```
 
-1. The IDaaS Core SDK obtains an **OIDC Token** via machine-to-machine authentication
-2. This adapter sends the OIDC Token to the **PAM Developer API** to obtain AWS STS temporary credentials
+1. The IDaaS Core SDK obtains an **IDaaS Access Token** via machine-to-machine authentication
+2. This adapter sends the IDaaS Access Token to the **PAM Developer API** to obtain AWS STS temporary credentials
 3. The temporary credentials are used to authenticate with **AWS services** (S3, DynamoDB, Lambda, EC2, SQS, etc.)
 4. Credentials are **automatically cached and refreshed** before expiration
 
 ## Features
 
-- **AK-free Authentication**: Eliminates the need for long-term AWS AccessKey, uses OIDC Token to obtain AWS STS temporary credentials via IDaaS PAM, reducing the risk of credential leakage
+- **AK-free Authentication**: Eliminates the need for long-term AWS AccessKey, uses IDaaS Access Token to obtain AWS STS temporary credentials via IDaaS PAM, reducing the risk of credential leakage
 - **AWS SDK Compatible**: Provides `resolve_credentials()` and `get_boto3_session()`, can be used with all AWS service clients (S3, DynamoDB, Lambda, EC2, SQS, etc.)
 - **Automatic Credential Refresh**: Built-in credential caching with stale-time and prefetch-time based automatic refresh, ensuring seamless credential rotation
 - **Simple Integration**: Factory class provides one-line creation of credential providers, minimizing integration effort
@@ -41,7 +41,7 @@ The provider constructor and credential factory methods accept the optional keyw
 
 - Python 3.9 or newer for STS credentials via `resolve_credentials()`.
 - Python 3.10 or newer with the `[boto3]` extra for `get_boto3_session()` and automatic refresh in AWS clients.
-- `cloud-idaas-core>=0.0.8b0,<0.0.9`.
+- `cloud-idaas-core>=0.0.8b0,<=0.0.9b0`.
 
 ## Installation
 
@@ -57,7 +57,7 @@ PAM failures expose `error_code`, `request_id` and `status_code` when available.
 
 ## Prerequisites
 
-This SDK depends on [cloud-idaas-core](https://pypi.org/project/cloud-idaas-core/). You need to complete the IDaaS Core SDK initialization before using this adapter.
+This adapter depends on [cloud-idaas-core](https://pypi.org/project/cloud-idaas-core/). Initialize Core if you use its factory defaults as shown below. To construct the provider directly, supply the PAM endpoint, instance ID and token source.
 
 1. Install and configure `cloud-idaas-core`, refer to [cloud-idaas-core README](https://github.com/cloud-idaas/idaas-python-core-sdk/blob/main/README.md) for details.
 
@@ -197,18 +197,16 @@ The factory inherits Core HTTP settings when it obtains the endpoint, instance I
 
 With a custom Core transport, the factory creates the PAM client from Core configuration and may read the proxy environment again at provider creation. Pass explicit proxy settings for a fixed route. The required Core revision bypasses proxies for instance metadata and does not apply the general `NO_PROXY` list. The factory also inherits the TLS certificate verification setting. Keep verification enabled in production.
 
-### Upgrading to 0.0.4b0
-
-Credential resolution and boto3 signing check the earliest trusted deadline. An expired credential raises `ExpiredCredential`; malformed deadlines raise `InvalidExpiration`. Account for both codes in retry logic. Omitting `accessCredentialExpiresAt` allows the STS expiration to govern. An explicit JSON null is invalid. A supplied `expiredTime` also caps the credential lifetime. If a refresh times out after the cache expires, catch the outer `CredentialException` with code `ExpiredCredential`. The sanitized `ConcurrentOperationException` is available through `__cause__`. Only identifier-like upstream business codes and three-digit HTTP error codes are retained. Other values fall back to a safe category or HTTP status. Use the request ID to correlate logs. The factory inherits Core TLS certificate verification settings, so check production configuration when upgrading.
-
-If you need to customize the endpoint, timeouts, or provide your own OIDC Token provider, use the constructor directly:
+If you need to customize the endpoint, timeouts, or provide your own IDaaS Access Token provider, use the constructor directly:
 
 ```python
 from cloud_idaas.core import IDaaSCredentialProviderFactory
 from cloud_idaas.adapter.aws.pam import IDaaSPamAwsCredentialsProvider
 
 IDaaSCredentialProviderFactory.init()
-oidc_token_provider = IDaaSCredentialProviderFactory.get_idaas_credential_provider()
+oidc_token_provider = IDaaSCredentialProviderFactory.get_idaas_credential_provider_by_scope(
+    "urn:cloud:idaas:pam|.all",
+)
 
 provider = IDaaSPamAwsCredentialsProvider(
     developer_api_endpoint="https://your-pam-endpoint.example.com",
@@ -219,6 +217,18 @@ provider = IDaaSPamAwsCredentialsProvider(
     read_timeout=8000,
 )
 ```
+
+### Upgrading to 0.0.4b0
+
+Credential resolution and boto3 signing check the earliest trusted deadline. An expired credential raises `ExpiredCredential`; malformed deadlines raise `InvalidExpiration`. Account for both codes in retry logic. Omitting `accessCredentialExpiresAt` allows the STS expiration to govern. An explicit JSON null is invalid. A supplied `expiredTime` also caps the credential lifetime. If the cache is expired and waiting for another caller's refresh times out, the outer `CredentialException` has code `ExpiredCredential`, with a sanitized `ConcurrentOperationException` in `__cause__`. Only identifier-like upstream business codes and three-digit HTTP error codes are retained. Other values fall back to a safe category or HTTP status. Use the request ID to correlate logs. The factory inherits Core TLS certificate verification settings, so check production configuration when upgrading.
+
+## Credential refresh and identity changes
+
+With Core 0.0.9b0, a retryable refresh failure starts a cooldown. During cooldown, the provider skips refresh and returns an unexpired cached credential only if the refresh policy permits it. An explicit authentication or authorization refusal stops delivery of the cached credential.
+
+With Core 0.0.9b0, changing `role_arn` or replacing `oidc_token_provider` clears the prior identity's STS cache and cooldown. Subsequent access fetches credentials for the new identity. With Core 0.0.8b0, create a new provider and configure your cloud SDK client to use it when changing identities. Callers retain previously returned STS snapshots, subject to their original expiration and cloud permissions.
+
+With the default transport, PAM response-body timeouts can report `ReadTimeOut`. Core 0.0.9b0 can also retain the HTTP status and request ID when available.
 
 ## API Reference
 
@@ -232,7 +242,7 @@ Factory class providing a static method to create credential providers. Automati
 
 ### IDaaSPamAwsCredentialsProvider
 
-Core credentials provider. Obtains AWS STS temporary credentials from the PAM Developer API using an OIDC Token, with automatic caching and refresh.
+Core credentials provider. Obtains AWS STS temporary credentials from the PAM Developer API using an IDaaS Access Token, with automatic caching and refresh.
 
 #### Constructor Parameters
 
@@ -240,7 +250,7 @@ Core credentials provider. Obtains AWS STS temporary credentials from the PAM De
 |-----------|------|----------|---------|-------------|
 | developer_api_endpoint | str | Yes | - | PAM Developer API endpoint |
 | idaas_instance_id | str | Yes | - | IDaaS instance ID |
-| oidc_token_provider | OidcTokenProvider | Yes | - | OIDC Token provider from Core SDK |
+| oidc_token_provider | OidcTokenProvider | Yes | - | Provides an IDaaS Access Token authorized for the PAM scope |
 | role_arn | str | Yes | - | Cloud Account Role ARN |
 | connect_timeout | int | No | 5000 | Connection timeout in milliseconds |
 | read_timeout | int | No | 10000 | Read timeout in milliseconds |
@@ -251,9 +261,9 @@ Core credentials provider. Obtains AWS STS temporary credentials from the PAM De
 
 | Method | Return Type | Description |
 |--------|-------------|-------------|
-| `resolve_credentials()` | `AwsSessionCredentials` | Returns cached credentials (includes `access_key_id`, `secret_access_key`, `session_token`, `expiration`), auto-refreshes if expired |
+| `resolve_credentials()` | `AwsSessionCredentials` | Returns cached credentials (includes `access_key_id`, `secret_access_key`, `session_token`, `expiration`) and refreshes on access when eligible |
 | `get_boto3_session(**kwargs)` | `boto3.Session` | Creates a boto3 session whose clients refresh PAM credentials |
-| `close()` | None | Releases resources |
+| `close()` | None | Stops credential delivery and admission of new PAM requests. In-flight requests can finish. Borrowed credential sources remain caller-owned. |
 
 ### AwsSessionCredentials
 

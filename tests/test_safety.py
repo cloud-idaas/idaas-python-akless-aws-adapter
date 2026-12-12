@@ -2,6 +2,7 @@
 
 import json
 import traceback
+from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
@@ -148,19 +149,20 @@ def test_all_provided_deadlines_are_validated(field, invalid, sample_sts_respons
         provider._refresh_credential()
 
 
-def test_expired_cached_snapshot_rejected_on_lock_timeout():
+def test_expired_cached_snapshot_rejected_on_follower_timeout():
     provider = _build_provider()
     past = datetime.now(timezone.utc) - timedelta(seconds=1)
     expired = AwsSessionCredentials("key", "secret", "token", past)
     cache = provider.get_cached_result_supplier()
     cache._cached_value = RefreshResult(expired, expires_at=past)
-    cache._refresh_lock = MagicMock()
-    cache._refresh_lock.acquire.return_value = False
+    flight = Future()
+    refresh = getattr(cache, "_refresh_coordinator", None) or cache
+    refresh._flight = flight
+    cache._shared_refresh_wait = timedelta(0)
     provider._expiration = datetime.now(timezone.utc) + timedelta(hours=1)
     with pytest.raises(CredentialException):
         provider.resolve_credentials()
-    cache._refresh_lock.acquire.assert_called_once()
-    cache._refresh_lock.release.assert_not_called()
+    assert not flight.done()
 
 
 def test_aws_deadline_uses_only_aws_and_envelope_fields(sample_sts_response):
@@ -208,7 +210,9 @@ def test_expired_cache_preserves_classified_refresh_failure():
     provider = _build_provider()
     cache = MagicMock()
     cache.get.side_effect = CacheException(
-        "ExpiredCredential", "expired", cause=ServerException("PamUnavailable", "service unavailable", "req-expired", 503)
+        "ExpiredCredential",
+        "expired",
+        cause=ServerException("PamUnavailable", "service unavailable", "req-expired", 503),
     )
     provider._cached_result_supplier = cache
     with pytest.raises(ServerException) as caught:

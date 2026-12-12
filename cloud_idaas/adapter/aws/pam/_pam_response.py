@@ -3,6 +3,7 @@
 import json
 import re
 from collections.abc import Mapping
+from concurrent.futures import CancelledError
 from decimal import Decimal
 from urllib.parse import urlsplit
 
@@ -18,6 +19,20 @@ from cloud_idaas.core import (
 from cloud_idaas.core.http.default_http_client import DefaultHttpClient
 from cloud_idaas.core.http.http_response import HttpResponse
 from cloud_idaas.core.util import sanitize_diagnostic
+
+try:
+    import cloud_idaas.core.http._retry_hint as _retry_metadata
+except ModuleNotFoundError as error:
+    if error.name != "cloud_idaas.core.http._retry_hint":
+        raise
+    _retry_metadata = None
+
+if _retry_metadata is not None:
+    from cloud_idaas.core.http import _response as _core_response
+
+    _response_body_transport_failure = getattr(_core_response, "_response_body_transport_failure", None)
+else:
+    _response_body_transport_failure = None
 
 _SENSITIVE_ALIAS_VALUE = re.compile(
     r"""(?<![\w-])(["']?(?:secret[_-]?access[_-]?key|tmp[_-]?secret[_-]?(?:key|id)|"""
@@ -112,7 +127,7 @@ def invalid_response(response, message, token, data=None, *, code="InvalidCreden
 def _read_body(body):
     try:
         return json.loads(body, parse_float=Decimal)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
 
 
@@ -145,9 +160,26 @@ class PamHttpClient(DefaultHttpClient):
 
 
 def read_sts(response, token, vendor_key, required_fields):
-    data = _read_body(response.body)
+    hint = (
+        _retry_metadata.retry_hint(response.status_code, getattr(response, "headers", None), "pam")
+        if _retry_metadata is not None
+        else None
+    )
     if response.status_code != 200:
-        raise _response_failure(response, data, (token,))
+        try:
+            body = response.body
+        except CancelledError:
+            raise
+        except Exception as error:
+            failure = _response_failure(response, {}, (token,))
+            if _response_body_transport_failure is not None:
+                failure = _response_body_transport_failure(error, response.status_code, failure) or failure
+        else:
+            failure = _response_failure(response, _read_body(body), (token,))
+        if _retry_metadata is not None:
+            _retry_metadata.attach_retry_hint(failure, hint)
+        raise failure
+    data = _read_body(response.body)
     credential = data.get("cloudAccountRoleAccessCredential") if isinstance(data, dict) else None
     sts = credential.get(vendor_key) if isinstance(credential, dict) else None
     if not isinstance(sts, dict) or any(
@@ -212,9 +244,15 @@ def get_cached_credential(cache, read_token=None):
             )
             failure.status_code = getattr(cause, "status_code", None) or getattr(safe_cause, "status_code", None)
         elif isinstance(cause, HttpException):
+            if isinstance(cause.cause, (ClientException, ServerException)):
+                safe_cause = copy_http_error(cause.cause, secrets)
             failure = CredentialException(
-                "PamTransportError", safe_message(cause.message, secrets) or "PAM transport failed"
+                "PamTransportError",
+                safe_message(cause.message, secrets) or "PAM transport failed",
+                cause=safe_cause,
+                request_id=getattr(safe_cause, "request_id", None),
             )
+            failure.status_code = getattr(safe_cause, "status_code", None)
         else:
             failure = CredentialException(
                 _error_code(error.error_code, secrets) or "CredentialRefreshFailed",
@@ -222,4 +260,6 @@ def get_cached_credential(cache, read_token=None):
                 request_id=_identifier(getattr(error, "request_id", None), secrets),
             )
             failure.status_code = getattr(error, "status_code", None)
+        if _retry_metadata is not None:
+            _retry_metadata.copy_retry_metadata(error, failure)
     raise failure from safe_cause

@@ -3,7 +3,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
-[![Version](https://img.shields.io/badge/version-0.0.4b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
+[![Version](https://img.shields.io/badge/version-0.0.5b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
 
 简体中文 | [English](README.md)
 
@@ -11,28 +11,28 @@ IDaaS（身份即服务）AKless AWS 适配器的 Python SDK —— 通过 IDaaS
 
 ## STS 有效期
 
-此适配器要求 `cloud-idaas-core>=0.0.8b0,<0.0.9`。若要在调用线程执行预取，可向 Provider 或工厂传入 `async_credential_update_enabled=False`。
+此适配器要求 `cloud-idaas-core>=0.0.8b0,<=0.0.9b0`。若要在调用线程执行预取，可向 Provider 或工厂传入 `async_credential_update_enabled=False`。
 
 Provider 构造函数和凭证工厂方法支持可选关键字参数 `duration_seconds`，范围为 900 到 43200 秒。省略该参数时，请求沿用 PAM 的默认有效期。SDK 按响应中的实际剩余寿命计算刷新点，达到 2/3 后取凭证触发后台预取，达到 4/5 后取凭证同步刷新。
 
 ## 工作原理
 
 ```
-┌──────────┐    OIDC Token    ┌──────────────┐   AWS STS 临时凭证       ┌─────────────┐
+┌──────────┐ IDaaS Access Token ┌──────────────┐   AWS STS 临时凭证       ┌─────────────┐
 │  IDaaS   │ ──────────────►  │  PAM          │ ──────────────────────► │  AWS        │
 │  Core    │                  │  Developer    │   (accessKeyId,         │  服务       │
 │  SDK     │                  │  API          │    secretAccessKey,     │  (S3 等)    │
 └──────────┘                  └──────────────┘    sessionToken)         └─────────────┘
 ```
 
-1. IDaaS Core SDK 通过机器对机器认证获取 **OIDC Token**
-2. 本适配器将 OIDC Token 发送到 **PAM Developer API** 获取 AWS STS 临时凭证
+1. IDaaS Core SDK 通过机器对机器认证获取 **IDaaS Access Token**
+2. 本适配器将 IDaaS Access Token 发送到 **PAM Developer API** 获取 AWS STS 临时凭证
 3. 临时凭证用于 **AWS 服务** 认证（S3、DynamoDB、Lambda、EC2、SQS 等）
 4. 凭证在过期前 **自动缓存和刷新**
 
 ## 功能特性
 
-- **免 AK 认证**：无需长期 AWS AccessKey，使用 OIDC Token 通过 IDaaS PAM 获取 AWS STS 临时凭证，降低凭证泄露风险
+- **免 AK 认证**：无需长期 AWS AccessKey，使用 IDaaS Access Token 通过 IDaaS PAM 获取 AWS STS 临时凭证，降低凭证泄露风险
 - **AWS SDK 兼容**：提供 `resolve_credentials()` 和 `get_boto3_session()` 方法，可配合所有 AWS 服务客户端使用（S3、DynamoDB、Lambda、EC2、SQS 等）
 - **自动凭证刷新**：内置凭证缓存，基于过期时间自动刷新（支持 staleTime 和 prefetchTime 机制），确保凭证无缝轮转
 - **简单集成**：工厂类提供一行代码创建凭证提供器，最大程度降低集成成本
@@ -41,7 +41,7 @@ Provider 构造函数和凭证工厂方法支持可选关键字参数 `duration_
 
 - Python 3.9 及以上支持通过 `resolve_credentials()` 获取 STS 临时凭据。
 - `get_boto3_session()` 和 AWS 客户端凭据自动轮转需要 Python 3.10 及以上，并安装 `[boto3]` 扩展。
-- 依赖 `cloud-idaas-core>=0.0.8b0,<0.0.9`。
+- 依赖 `cloud-idaas-core>=0.0.8b0,<=0.0.9b0`。
 
 ## 安装
 
@@ -57,7 +57,7 @@ PAM 异常保留可用的 `error_code`、`request_id` 和 `status_code`，并对
 
 ## 前置准备
 
-本 SDK 依赖 [cloud-idaas-core](https://pypi.org/project/cloud-idaas-core/)，使用本适配器前需要先完成 IDaaS Core SDK 的初始化。
+本适配器依赖 [cloud-idaas-core](https://pypi.org/project/cloud-idaas-core/)。按下文使用 Core 工厂的默认配置时，需要先初始化 Core。直接构造 Provider 时可显式传入 PAM 端点、实例 ID 和凭据源。
 
 1. 安装并配置 `cloud-idaas-core`，详情参见 [cloud-idaas-core README](https://github.com/cloud-idaas/idaas-python-core-sdk/blob/main/README_zh.md)。
 
@@ -197,18 +197,16 @@ with IDaaSPamAklessCredentialFactory.get_aws_credentials_provider(
 
 使用自定义 Core 传输时，工厂从 Core 配置创建 PAM 客户端，可能在创建 Provider 时重新读取代理环境变量。需要固定路由时请显式传入代理配置。当前依赖的 Core 不使用通用 `NO_PROXY` 列表；实例元数据始终直连。工厂也继承 TLS 证书校验设置，生产环境请保持校验开启。
 
-### 升级到 0.0.4b0
-
-`resolve_credentials()` 和 boto3 签名在取证时检查最早的有效期限。已过期会抛出 `ExpiredCredential`；期限格式错误会抛出 `InvalidExpiration`。按错误码处理重试的调用方应区分两者。省略 `accessCredentialExpiresAt` 时可以使用 STS 到期时间，显式传入 JSON null 会触发 `InvalidExpiration`。如果提供了 `expiredTime`，凭证有效期也受它限制。若刷新超时且缓存已过期，捕获外层的 `CredentialException`（错误码 `ExpiredCredential`）；脱敏后的 `ConcurrentOperationException` 可通过 `__cause__` 获取。上游业务错误码仅保留合法标识符或三位 HTTP 错误码，其他值回退为安全分类或 HTTP 状态码，可用请求 ID 关联日志。工厂会继承 Core 的 TLS 证书校验设置，升级时请核对生产配置。
-
-如果需要自定义端点、超时时间或使用自定义的 OIDC Token 提供器，可以直接使用构造函数：
+如果需要自定义端点、超时时间或使用自定义的 IDaaS Access Token 提供器，可以直接使用构造函数：
 
 ```python
 from cloud_idaas.core import IDaaSCredentialProviderFactory
 from cloud_idaas.adapter.aws.pam import IDaaSPamAwsCredentialsProvider
 
 IDaaSCredentialProviderFactory.init()
-oidc_token_provider = IDaaSCredentialProviderFactory.get_idaas_credential_provider()
+oidc_token_provider = IDaaSCredentialProviderFactory.get_idaas_credential_provider_by_scope(
+    "urn:cloud:idaas:pam|.all",
+)
 
 provider = IDaaSPamAwsCredentialsProvider(
     developer_api_endpoint="https://your-pam-endpoint.example.com",
@@ -219,6 +217,18 @@ provider = IDaaSPamAwsCredentialsProvider(
     read_timeout=8000,
 )
 ```
+
+### 升级到 0.0.4b0
+
+`resolve_credentials()` 和 boto3 签名在取证时检查最早的有效期限。已过期会抛出 `ExpiredCredential`；期限格式错误会抛出 `InvalidExpiration`。按错误码处理重试的调用方应区分两者。省略 `accessCredentialExpiresAt` 时可以使用 STS 到期时间，显式传入 JSON null 会触发 `InvalidExpiration`。如果提供了 `expiredTime`，凭证有效期也受它限制。缓存已过期且等待其他调用者刷新超时时，外层会抛出错误码为 `ExpiredCredential` 的 `CredentialException`，可通过 `__cause__` 获取脱敏后的 `ConcurrentOperationException`。上游业务错误码仅保留合法标识符或三位 HTTP 错误码，其他值回退为安全分类或 HTTP 状态码，可用请求 ID 关联日志。工厂会继承 Core 的 TLS 证书校验设置，升级时请核对生产配置。
+
+## 凭据刷新与身份切换
+
+搭配 Core 0.0.9b0 时，可重试的刷新失败会触发冷却期。冷却期内跳过刷新，仅在刷新策略允许时返回仍有效的缓存凭据。收到明确的认证或授权拒绝时，Provider 会停止交付旧凭据。
+
+搭配 Core 0.0.9b0 时，修改 `role_arn` 或替换 `oidc_token_provider` 会清除旧身份的 STS 缓存和冷却状态，后续访问按新身份获取凭据。搭配 Core 0.0.8b0 时，切换身份请创建新的 Provider，并让云 SDK 客户端使用新 Provider。已返回的 STS 快照由调用方持有，仍受原有效期和云服务权限约束。
+
+使用默认 HTTP 传输时，读取 PAM 响应体超时可通过异常诊断取得 `ReadTimeOut`。Core 0.0.9b0 还可在有相应信息时保留 HTTP 状态码和请求 ID。
 
 ## API 参考
 
@@ -232,7 +242,7 @@ provider = IDaaSPamAwsCredentialsProvider(
 
 ### IDaaSPamAwsCredentialsProvider
 
-核心凭证提供器，使用 OIDC Token 从 PAM Developer API 获取 AWS STS 临时凭证，自动缓存和刷新。
+核心凭证提供器，使用 IDaaS Access Token 从 PAM Developer API 获取 AWS STS 临时凭证，自动缓存和刷新。
 
 #### 构造函数参数
 
@@ -240,7 +250,7 @@ provider = IDaaSPamAwsCredentialsProvider(
 |------|------|------|--------|------|
 | developer_api_endpoint | str | 是 | - | PAM Developer API 端点 |
 | idaas_instance_id | str | 是 | - | IDaaS 实例 ID |
-| oidc_token_provider | OidcTokenProvider | 是 | - | 来自 Core SDK 的 OIDC Token 提供器 |
+| oidc_token_provider | OidcTokenProvider | 是 | - | 提供已获 PAM scope 授权的 IDaaS Access Token |
 | role_arn | str | 是 | - | 云账号角色 ARN |
 | connect_timeout | int | 否 | 5000 | 连接超时时间（毫秒） |
 | read_timeout | int | 否 | 10000 | 读取超时时间（毫秒） |
@@ -251,9 +261,9 @@ provider = IDaaSPamAwsCredentialsProvider(
 
 | 方法 | 返回类型 | 描述 |
 |------|----------|------|
-| `resolve_credentials()` | `AwsSessionCredentials` | 返回缓存的凭证（包含 `access_key_id`、`secret_access_key`、`session_token`、`expiration`），过期时自动刷新 |
+| `resolve_credentials()` | `AwsSessionCredentials` | 返回缓存的凭证（包含 `access_key_id`、`secret_access_key`、`session_token`、`expiration`），在具备刷新资格时按需刷新 |
 | `get_boto3_session(**kwargs)` | `boto3.Session` | 创建支持 PAM 凭据自动轮转的 boto3 Session |
-| `close()` | None | 释放资源 |
+| `close()` | None | 停止凭据交付和新的 PAM 请求准入，已准入的请求可继续完成。借用的凭据源由调用方管理。 |
 
 ### AwsSessionCredentials
 

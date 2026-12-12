@@ -6,6 +6,7 @@ Can be used directly with boto3 via ``get_boto3_session()``.
 """
 
 import sys
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -118,9 +119,12 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
             stale_value_behavior=stale_value_behavior,
             share_refresh=True,
         )
+        enable_backoff = getattr(self._cached_result_supplier, "_enable_failure_backoff", None)
+        if enable_backoff is not None:
+            enable_backoff()
 
-        self.role_arn: str = role_arn
-        self.oidc_token_provider: OidcTokenProvider = oidc_token_provider
+        self.role_arn = role_arn
+        self.oidc_token_provider = oidc_token_provider
         # 旧接口显式指定的超时优先，其余选项继承创建时的配置。
         config = http_configuration or HttpConfiguration()
         self.connect_timeout = config.connect_timeout if connect_timeout is None else connect_timeout
@@ -132,14 +136,64 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
         self.developer_api_endpoint: str = developer_api_endpoint
         self.developer_api_path: str = OBTAIN_ACCESS_CREDENTIAL_PATH % self.idaas_instance_id
 
-        self._http_client: HttpClient = PamHttpClient(
+        self._owned_transport = PamHttpClient(
             connect_timeout=self.connect_timeout,
             read_timeout=self.read_timeout,
             unsafe_ignore_ssl_cert=config.unsafe_ignore_ssl_cert,
             proxy_configuration=_proxy_configuration if _proxy_configuration is not None else config,
         )
+        self._http_client: HttpClient = self._owned_transport
+        self._closed = threading.Event()
         self._oidc_token: Optional[str] = None
         self._expiration: Optional[datetime] = None
+
+    @property
+    def role_arn(self) -> str:
+        return self._role_arn
+
+    @role_arn.setter
+    def role_arn(self, value: str) -> None:
+        self._set_pam_identity("_role_arn", value)
+
+    @property
+    def oidc_token_provider(self) -> OidcTokenProvider:
+        return self._oidc_token_provider
+
+    @oidc_token_provider.setter
+    def oidc_token_provider(self, value: OidcTokenProvider) -> None:
+        self._set_pam_identity("_oidc_token_provider", value)
+
+    def _set_pam_identity(self, name: str, value: object) -> None:
+        cache = getattr(self, "_cached_result_supplier", None)
+        replace_identity = getattr(cache, "_replace_refresh_identity", None)
+        state = vars(self)
+        if name not in state or replace_identity is None:
+            state[name] = value
+            return
+
+        retired: tuple[object, ...] = ()
+
+        def update() -> bool:
+            nonlocal retired
+            previous = state[name]
+            if previous is value:
+                return False
+            same_role = (
+                name == "_role_arn"
+                and isinstance(previous, str)
+                and isinstance(value, str)
+                and str.__eq__(previous, value)
+            )
+            retired = (previous, state.get("_oidc_token"), state.get("_expiration"))
+            state[name] = value
+            if same_role:
+                return False
+            state.update(_oidc_token=None, _expiration=None)
+            return True
+
+        replace_identity(update)
+        # Releasing a caller-owned source can run its finalizer outside the cache lock.
+        del retired
 
     @property
     def oidc_token(self) -> Optional[str]:
@@ -167,9 +221,22 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
             secretAccessKey, sessionToken, and expiration.
         """
         credential = get_cached_credential(self.get_cached_result_supplier(), lambda: self._oidc_token)
+        self._ensure_open()
         if credential.expiration is not None and datetime.now(timezone.utc) >= credential.expiration:
             raise CredentialException("ExpiredCredential", "AWS session credential is expired")
         return credential
+
+    def close(self) -> None:
+        """Stop refreshing credentials and close the owned PAM transport."""
+        self._closed.set()
+        try:
+            super().close()
+        finally:
+            self._owned_transport.close()
+
+    def _ensure_open(self) -> None:
+        if self._closed.is_set():
+            raise CredentialException("CredentialProviderClosed", "Credential provider is closed")
 
     def get_boto3_session(self, **kwargs: Any) -> Any:
         """Create a ``boto3.Session`` with IDaaS PAM credentials.
@@ -248,12 +315,29 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
     def _get_new_session_credentials(self, client: HttpClient) -> RefreshResult[AwsSessionCredentials]:
         """Obtain new AWS STS temporary credentials from the PAM Developer API."""
         endpoint = https_endpoint(self.developer_api_endpoint)
-        token = read_credential_source(self.oidc_token_provider.get_oidc_token)
-        if not isinstance(token, str) or not token.strip() or not token.isprintable():
-            raise CredentialException("InvalidTokenResponse", "Credential provider did not return a valid Bearer token")
-        self._oidc_token = token
+        snapshot = getattr(self._cached_result_supplier, "_snapshot_refresh_source", lambda read: read())
+        role_arn, source = self.role_arn, self.oidc_token_provider
+        snapshot(lambda: None)
+        state = vars(self)
 
-        queries = {CLOUD_ACCOUNT_ROLE_EXTERNAL_ID: self.role_arn}
+        def publish_diagnostic(name: str, value: object) -> object:
+            previous = state.get(name)
+            state[name] = value
+            return previous
+
+        def read_token() -> str:
+            token = source.get_oidc_token()
+            self._ensure_open()
+            if not isinstance(token, str) or not token.strip() or not token.isprintable():
+                raise CredentialException(
+                    "InvalidTokenResponse", "Credential provider did not return a valid Bearer token"
+                )
+            return token
+
+        token = read_credential_source(read_token)
+        snapshot(lambda: publish_diagnostic("_oidc_token", token))
+
+        queries = {CLOUD_ACCOUNT_ROLE_EXTERNAL_ID: role_arn}
         if self._duration_seconds is not None:
             queries[CLOUD_ACCOUNT_ROLE_DURATION_SECONDS] = str(self._duration_seconds)
 
@@ -267,6 +351,7 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
             headers["User-Agent"] = [self._user_agent]
         http_request = HttpRequest.builder().http_method(HttpMethod.GET).url(url).headers(headers).build()
 
+        snapshot(lambda: None)
         response = call_external(lambda: client.send(http_request), secrets=(token,))
         data, access_credential, sts_token = read_sts(
             response,
@@ -304,5 +389,5 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
                 code="ExpiredCredential",
             )
         result = RefreshResult.from_expiration(credential, now, expiration_datetime)
-        self._expiration = expiration_datetime
+        snapshot(lambda: publish_diagnostic("_expiration", expiration_datetime))
         return result

@@ -475,15 +475,15 @@ def test_factory_accepts_explicit_config_and_strict_refresh(monkeypatch):
 
 
 def test_concurrent_refresh_failure_is_shared_with_diagnostics(monkeypatch):
+    _refresh_coordinator = pytest.importorskip("cloud_idaas.core.cache._refresh_coordinator")
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
     from cloud_idaas.core import CacheException
-    from cloud_idaas.core.cache import cached_result_supplier
 
     entered = Event()
     joined = Event()
-    actual_wait = cached_result_supplier.wait
+    actual_wait = _refresh_coordinator.wait
     source_failure = ServerException("PamUnavailable", "PAM temporarily unavailable", "request-concurrent", 503)
 
     def tracked_wait(*args, **kwargs):
@@ -496,7 +496,7 @@ def test_concurrent_refresh_failure_is_shared_with_diagnostics(monkeypatch):
             raise AssertionError("the second caller did not join the refresh")
         raise CacheException(cause=source_failure)
 
-    monkeypatch.setattr(cached_result_supplier, "wait", tracked_wait)
+    monkeypatch.setattr(_refresh_coordinator, "wait", tracked_wait)
     with _build_provider() as provider:
         supplier = provider.get_cached_result_supplier()
         supplier._value_supplier = MagicMock(side_effect=refresh)
