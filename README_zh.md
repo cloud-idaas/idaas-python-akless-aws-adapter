@@ -11,7 +11,7 @@ IDaaS（身份即服务）AKless AWS 适配器的 Python SDK —— 通过 IDaaS
 
 ## STS 有效期
 
-此适配器要求 `cloud-idaas-core>=0.0.8b0,<=0.0.9b0`。若要在调用线程执行预取，可向 Provider 或工厂传入 `async_credential_update_enabled=False`。
+此适配器要求 `cloud-idaas-core==0.0.9b0`。若要在调用线程执行预取，可向 Provider 或工厂传入 `async_credential_update_enabled=False`。
 
 Provider 构造函数和凭证工厂方法支持可选关键字参数 `duration_seconds`，范围为 900 到 43200 秒。省略该参数时，请求沿用 PAM 的默认有效期。SDK 按响应中的实际剩余寿命计算刷新点，达到 2/3 后取凭证触发后台预取，达到 4/5 后取凭证同步刷新。
 
@@ -41,7 +41,7 @@ Provider 构造函数和凭证工厂方法支持可选关键字参数 `duration_
 
 - Python 3.9 及以上支持通过 `resolve_credentials()` 获取 STS 临时凭据。
 - `get_boto3_session()` 和 AWS 客户端凭据自动轮转需要 Python 3.10 及以上，并安装 `[boto3]` 扩展。
-- 依赖 `cloud-idaas-core>=0.0.8b0,<=0.0.9b0`。
+- 依赖 `cloud-idaas-core==0.0.9b0`。
 
 ## 安装
 
@@ -226,9 +226,9 @@ provider = IDaaSPamAwsCredentialsProvider(
 
 搭配 Core 0.0.9b0 时，可重试的刷新失败会触发冷却期。冷却期内跳过刷新，仅在刷新策略允许时返回仍有效的缓存凭据。收到明确的认证或授权拒绝时，Provider 会停止交付旧凭据。
 
-搭配 Core 0.0.9b0 时，修改 `role_arn` 或替换 `oidc_token_provider` 会清除旧身份的 STS 缓存和冷却状态，后续访问按新身份获取凭据。搭配 Core 0.0.8b0 时，切换身份请创建新的 Provider，并让云 SDK 客户端使用新 Provider。已返回的 STS 快照由调用方持有，仍受原有效期和云服务权限约束。
+搭配 Core 0.0.9b0 时，修改 `role_arn` 或替换 `oidc_token_provider` 会清除旧身份的 STS 缓存和冷却状态，后续访问按新身份获取凭据。已返回的 STS 快照由调用方持有，仍受原有效期和云服务权限约束。
 
-使用默认 HTTP 传输时，读取 PAM 响应体超时可通过异常诊断取得 `ReadTimeOut`。Core 0.0.9b0 还可在有相应信息时保留 HTTP 状态码和请求 ID。
+使用默认 HTTP 传输时，读取 PAM 响应体超时可通过异常诊断取得 `ReadTimeOut`。诊断信息还可在有相应信息时保留 HTTP 状态码和请求 ID。
 
 ## API 参考
 

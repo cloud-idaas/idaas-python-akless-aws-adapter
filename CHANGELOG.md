@@ -4,7 +4,7 @@
 
 - Changing the role or replacing the token source discards the prior STS cache and cooldown with Core 0.0.9b0.
 - With Core 0.0.9b0, preserve refresh cooldown and safe read-timeout diagnostics, and stop cached STS delivery when PAM denies the role.
-- Keep the minimum Core dependency at 0.0.8b0 and extend the upper bound through 0.0.9b0. Upgrade both packages to enable the complete refresh behavior.
+- Require Core 0.0.9b0.
 
 ## 0.0.4b0（待发布）
 

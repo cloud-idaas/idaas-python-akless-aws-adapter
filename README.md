@@ -11,7 +11,7 @@ Python SDK for IDaaS (Identity as a Service) AKless AWS Adapter — Enables AK-f
 
 ## STS session duration
 
-This adapter requires `cloud-idaas-core>=0.0.8b0,<=0.0.9b0`. To run prefetch on the calling thread, pass `async_credential_update_enabled=False` to the provider or factory.
+This adapter requires `cloud-idaas-core==0.0.9b0`. To run prefetch on the calling thread, pass `async_credential_update_enabled=False` to the provider or factory.
 
 The provider constructor and credential factory methods accept the optional keyword `duration_seconds` (900 to 43200). Omitting it leaves the requested duration up to PAM. The provider uses the expiration returned by PAM to start background prefetch at two thirds of the remaining lifetime and synchronous refresh at four fifths.
 
@@ -41,7 +41,7 @@ The provider constructor and credential factory methods accept the optional keyw
 
 - Python 3.9 or newer for STS credentials via `resolve_credentials()`.
 - Python 3.10 or newer with the `[boto3]` extra for `get_boto3_session()` and automatic refresh in AWS clients.
-- `cloud-idaas-core>=0.0.8b0,<=0.0.9b0`.
+- `cloud-idaas-core==0.0.9b0`.
 
 ## Installation
 
@@ -226,9 +226,9 @@ Credential resolution and boto3 signing check the earliest trusted deadline. An 
 
 With Core 0.0.9b0, a retryable refresh failure starts a cooldown. During cooldown, the provider skips refresh and returns an unexpired cached credential only if the refresh policy permits it. An explicit authentication or authorization refusal stops delivery of the cached credential.
 
-With Core 0.0.9b0, changing `role_arn` or replacing `oidc_token_provider` clears the prior identity's STS cache and cooldown. Subsequent access fetches credentials for the new identity. With Core 0.0.8b0, create a new provider and configure your cloud SDK client to use it when changing identities. Callers retain previously returned STS snapshots, subject to their original expiration and cloud permissions.
+With Core 0.0.9b0, changing `role_arn` or replacing `oidc_token_provider` clears the prior identity's STS cache and cooldown. Subsequent access fetches credentials for the new identity. Callers retain previously returned STS snapshots, subject to their original expiration and cloud permissions.
 
-With the default transport, PAM response-body timeouts can report `ReadTimeOut`. Core 0.0.9b0 can also retain the HTTP status and request ID when available.
+With the default transport, PAM response-body timeouts can report `ReadTimeOut`. The diagnostics can also retain the HTTP status and request ID when available.
 
 ## API Reference
 
