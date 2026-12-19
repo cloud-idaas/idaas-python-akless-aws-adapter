@@ -97,7 +97,8 @@ def test_envelope_expiry_drives_all_refresh_points(sample_sts_response):
     client.send.return_value = MagicMock(status_code=200, body=json.dumps(sample_sts_response))
     result = provider._get_new_session_credentials(client)
     expected = datetime.fromtimestamp(earlier, timezone.utc)
-    assert result.expires_at == provider.expiration == expected
+    assert result.expires_at == expected
+    assert provider.expiration is None  # A fetch alone has not committed a credential.
     # Both points derive from the envelope even though the vendor timestamp is years away.
     assert abs(result.prefetch_time - (expected - (expected - now) / 3)) < timedelta(seconds=1)
     assert abs(result.stale_time - (expected - (expected - now) / 5)) < timedelta(seconds=1)
@@ -347,7 +348,9 @@ class TestCredentialsProviderProperties:
         mock_client.send.return_value = _make_http_response(200, json.dumps(sample_sts_response))
 
         assert provider.oidc_token is None
-        provider._get_new_session_credentials(mock_client)
+        cache = provider.get_cached_result_supplier()
+        cache._value_supplier = lambda: provider._get_new_session_credentials(mock_client)
+        provider.resolve_credentials()
         assert provider.oidc_token == SAMPLE_OIDC_TOKEN
 
     def test_expiration_updated_after_retrieval(self, mock_oidc_token_provider, sample_sts_response):
@@ -356,7 +359,9 @@ class TestCredentialsProviderProperties:
         mock_client.send.return_value = _make_http_response(200, json.dumps(sample_sts_response))
 
         assert provider.expiration is None
-        provider._get_new_session_credentials(mock_client)
+        cache = provider.get_cached_result_supplier()
+        cache._value_supplier = lambda: provider._get_new_session_credentials(mock_client)
+        provider.resolve_credentials()
         assert provider.expiration == SAMPLE_EXPIRATION_DATETIME
 
     def test_close_does_not_raise(self):
@@ -525,3 +530,34 @@ def test_public_error_code_and_request_id_have_separate_validation(code, expecte
     with pytest.raises(ServerException) as caught:
         provider.resolve_credentials()
     assert (caught.value.error_code, caught.value.request_id) == (expected, "reqpre_abc")
+
+
+def test_aws_adapter_sends_own_primary_user_agent_with_and_without_http_config(sample_sts_response):
+    from cloud_idaas.core.config.http_configuration import HttpConfiguration
+    from cloud_idaas.core.config.user_agent_config import UserAgentConfig
+
+    adapter = "/".join(UserAgentConfig.component("idaas-python-akless-aws-adapter", "cloud-idaas-akless-aws-adapter"))
+    core = "/".join(UserAgentConfig.component("idaas-python-core-sdk", "cloud-idaas-core"))
+
+    default_provider = _build_provider()
+    client = MagicMock()
+    client.send.return_value = MagicMock(status_code=200, body=json.dumps(sample_sts_response))
+    default_provider._get_new_session_credentials(client)
+    default_ua = client.send.call_args.args[0].headers["User-Agent"][0]
+    assert default_ua.startswith(f"{adapter} {core} Python/")
+    assert "OS(" in default_ua
+
+    cfg = HttpConfiguration.from_dict({"userAgentApplicationName": "aws-app"})
+    oidc = MagicMock()
+    oidc.get_oidc_token.return_value = SAMPLE_OIDC_TOKEN
+    configured_provider = IDaaSPamAwsCredentialsProvider(
+        developer_api_endpoint="https://pam.example.com",
+        idaas_instance_id="test-instance-id",
+        oidc_token_provider=oidc,
+        role_arn="test-role-external-id",
+        http_configuration=cfg,
+    )
+    configured_provider._get_new_session_credentials(client)
+    configured_ua = client.send.call_args.args[0].headers["User-Agent"][0]
+    assert configured_ua.startswith(f"{adapter} {core} Python/")
+    assert "app/aws-app" in configured_ua
