@@ -121,7 +121,10 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
         )
         enable_backoff = getattr(self._cached_result_supplier, "_enable_failure_backoff", None)
         if enable_backoff is not None:
-            enable_backoff()
+            if hasattr(self._cached_result_supplier, "_cold_start_throttling_retry"):
+                enable_backoff(cold_start_throttling_retry=True)
+            else:
+                enable_backoff()
 
         self.role_arn = role_arn
         self.oidc_token_provider = oidc_token_provider
@@ -129,7 +132,13 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
         config = http_configuration or HttpConfiguration()
         self.connect_timeout = config.connect_timeout if connect_timeout is None else connect_timeout
         self.read_timeout = config.read_timeout if read_timeout is None else read_timeout
-        self._user_agent = UserAgentConfig.get_user_agent_message(config) if http_configuration is not None else None
+        adapter_component = UserAgentConfig.component(
+            "idaas-python-akless-aws-adapter", "cloud-idaas-akless-aws-adapter"
+        )
+        self._user_agent = UserAgentConfig.get_user_agent_message(
+            http_configuration,
+            primary_component=adapter_component,
+        )
         self.idaas_instance_id: str = idaas_instance_id
 
         https_endpoint(developer_api_endpoint)
@@ -320,11 +329,6 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
         snapshot(lambda: None)
         state = vars(self)
 
-        def publish_diagnostic(name: str, value: object) -> object:
-            previous = state.get(name)
-            state[name] = value
-            return previous
-
         def read_token() -> str:
             token = source.get_oidc_token()
             self._ensure_open()
@@ -335,7 +339,7 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
             return token
 
         token = read_credential_source(read_token)
-        snapshot(lambda: publish_diagnostic("_oidc_token", token))
+        snapshot(lambda: None)
 
         queries = {CLOUD_ACCOUNT_ROLE_EXTERNAL_ID: role_arn}
         if self._duration_seconds is not None:
@@ -389,5 +393,11 @@ class IDaaSPamAwsCredentialsProvider(AbstractRefreshedCredentialProvider["AwsSes
                 code="ExpiredCredential",
             )
         result = RefreshResult.from_expiration(credential, now, expiration_datetime)
-        snapshot(lambda: publish_diagnostic("_expiration", expiration_datetime))
+        def publish() -> None:
+            state.update(_oidc_token=token, _expiration=expiration_datetime)
+
+        if hasattr(result, "_on_commit"):
+            result._on_commit = publish
+        else:
+            snapshot(publish)
         return result

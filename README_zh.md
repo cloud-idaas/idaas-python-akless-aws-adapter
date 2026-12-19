@@ -3,7 +3,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
-[![Version](https://img.shields.io/badge/version-0.0.5b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
+[![Version](https://img.shields.io/badge/version-0.0.6b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
 
 简体中文 | [English](README.md)
 
@@ -11,7 +11,7 @@ IDaaS（身份即服务）AKless AWS 适配器的 Python SDK —— 通过 IDaaS
 
 ## STS 有效期
 
-此适配器要求 `cloud-idaas-core==0.0.9b0`。若要在调用线程执行预取，可向 Provider 或工厂传入 `async_credential_update_enabled=False`。
+此适配器要求 `cloud-idaas-core>=0.0.10b0`。若要在调用线程执行预取，可向 Provider 或工厂传入 `async_credential_update_enabled=False`。
 
 Provider 构造函数和凭证工厂方法支持可选关键字参数 `duration_seconds`，范围为 900 到 43200 秒。省略该参数时，请求沿用 PAM 的默认有效期。SDK 按响应中的实际剩余寿命计算刷新点，达到 2/3 后取凭证触发后台预取，达到 4/5 后取凭证同步刷新。
 
@@ -41,7 +41,7 @@ Provider 构造函数和凭证工厂方法支持可选关键字参数 `duration_
 
 - Python 3.9 及以上支持通过 `resolve_credentials()` 获取 STS 临时凭据。
 - `get_boto3_session()` 和 AWS 客户端凭据自动轮转需要 Python 3.10 及以上，并安装 `[boto3]` 扩展。
-- 依赖 `cloud-idaas-core==0.0.9b0`。
+- 依赖 `cloud-idaas-core>=0.0.10b0`。
 
 ## 安装
 
@@ -218,15 +218,25 @@ provider = IDaaSPamAwsCredentialsProvider(
 )
 ```
 
-### 升级到 0.0.4b0
+### 凭据有效期
 
-`resolve_credentials()` 和 boto3 签名在取证时检查最早的有效期限。已过期会抛出 `ExpiredCredential`；期限格式错误会抛出 `InvalidExpiration`。按错误码处理重试的调用方应区分两者。省略 `accessCredentialExpiresAt` 时可以使用 STS 到期时间，显式传入 JSON null 会触发 `InvalidExpiration`。如果提供了 `expiredTime`，凭证有效期也受它限制。缓存已过期且等待其他调用者刷新超时时，外层会抛出错误码为 `ExpiredCredential` 的 `CredentialException`，可通过 `__cause__` 获取脱敏后的 `ConcurrentOperationException`。上游业务错误码仅保留合法标识符或三位 HTTP 错误码，其他值回退为安全分类或 HTTP 状态码，可用请求 ID 关联日志。工厂会继承 Core 的 TLS 证书校验设置，升级时请核对生产配置。
+`resolve_credentials()` 和 boto3 签名在取证时检查最早的有效期限。已过期会抛出 `ExpiredCredential`；期限格式错误会抛出 `InvalidExpiration`。按错误码处理重试的调用方应区分两者。省略 `accessCredentialExpiresAt` 时可以使用 STS 到期时间，显式传入 JSON null 会触发 `InvalidExpiration`。如果提供了 `expiredTime`，凭证有效期也受它限制。上游业务错误码仅保留合法标识符或三位 HTTP 错误码，其他值回退为安全分类或 HTTP 状态码，可用请求 ID 关联日志。工厂会继承 Core 的 TLS 证书校验设置，升级时请核对生产配置。
 
 ## 凭据刷新与身份切换
 
-搭配 Core 0.0.9b0 时，可重试的刷新失败会触发冷却期。冷却期内跳过刷新，仅在刷新策略允许时返回仍有效的缓存凭据。收到明确的认证或授权拒绝时，Provider 会停止交付旧凭据。
+### 升级到 0.0.6b0
 
-搭配 Core 0.0.9b0 时，修改 `role_arn` 或替换 `oidc_token_provider` 会清除旧身份的 STS 缓存和冷却状态，后续访问按新身份获取凭据。已返回的 STS 快照由调用方持有，仍受原有效期和云服务权限约束。
+请搭配 `cloud-idaas-core>=0.0.10b0`。PAM 的 `error_code` 可能从兜底值 `HTTP_400` 变为 `ThrottlingException` 等合法服务端错误码。判断 HTTP 状态请使用 `status_code` 或查看异常链中的类型（4xx 为 `ClientException`，5xx 为 `ServerException`）。POP 返回 HTTP 200、`code=401` 且无角色凭据时，按 401 客户端错误处理。可记录 `request_id` 关联排查，包括来自 `X-IDaaS-Request-Id` 的值。
+
+从 `cloud_idaas.core` 导入 `classify_error`，传入捕获的异常即可查看 `kind`、`is_throttling` 和 `is_retryable`。400 `ThrottlingException` 表示限流。400 `IDPCommunicationError` 属于瞬态故障，不触发 STS 限流短重试。
+
+- **首次获取或 STS 硬过期**。并发调用共享一次刷新，仅限流时最多重试 3 次。2 秒预算限制可安排的退避。延迟唤醒会消耗后续等待额度，已安排的重试仍可在 3500 毫秒软预算（含网络耗时）和调用期限内发起。已发出的请求沿用原超时，超出软预算后返回的有效结果仍可使用。请勿在 HTTP 层叠加重试。
+- **续期**。有效期内不做阻塞重试，普通失败（包括 401/403）保留有效凭据。预取失败后至 `stale` 前两种模式均可返回有效值。进入 `stale` 后，刷新失败或冷却期间只有默认的 `LENIENT` 可回退。需要此时报错可将 Provider 的 `stale_value_behavior` 设为 `StaleValueBehavior.STRICT`。
+- **冷却**。首次获取失败没有本地冷却。续期失败的冷却基准依次为 1、2、4、8、10 秒，之后保持 10 秒，另加最多 20% 抖动。硬过期时仅重置一次本地冷却，保留有效的 `Retry-After` 限制（最长 60 秒）。无限制时首个调用立即刷新，失败后从 1 秒起重新冷却。冷却中不发请求，两种模式均不交付过期凭据。
+
+### 身份切换
+
+搭配 Core 0.0.10b0 时，修改 `role_arn` 或替换 `oidc_token_provider` 会清除旧身份的 STS 缓存和冷却状态，后续访问按新身份获取凭据。已返回的 STS 快照由调用方持有，仍受原有效期和云服务权限约束。
 
 使用默认 HTTP 传输时，读取 PAM 响应体超时可通过异常诊断取得 `ReadTimeOut`。诊断信息还可在有相应信息时保留 HTTP 状态码和请求 ID。
 

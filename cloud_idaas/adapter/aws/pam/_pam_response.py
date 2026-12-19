@@ -78,36 +78,40 @@ def https_endpoint(endpoint):
 
 def _identifier(value, secrets):
     value = str(value) if isinstance(value, str) or type(value) is int else value
-    if isinstance(value, str) and 0 < len(value) <= 256 and sanitize_diagnostic(value, secrets) == value:
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value):
+        if sanitize_diagnostic(value, secrets) != value:
+            return None
         return value
     return None
 
 
-_ERROR_CODE = re.compile(r"(?:[A-Za-z][A-Za-z0-9_.-]{0,127}|[1-5][0-9]{2})")
-
-
 def _error_code(value, secrets):
     code = _identifier(value, secrets)
-    return code if code and _ERROR_CODE.fullmatch(code) else None
+    return code if code and re.fullmatch(r"(?:[A-Za-z][A-Za-z0-9._:-]{0,127}|[3-5][0-9]{2})", code) else None
 
 
 def _fields(response, data, secrets):
     data = data if isinstance(data, dict) else {}
     raw_headers = getattr(response, "headers", None)
     headers = {name.lower(): value for name, value in raw_headers.items()} if isinstance(raw_headers, Mapping) else {}
-    code = _error_code(data.get("error") or data.get("Code") or data.get("code") or data.get("errorCode"), secrets)
+    code = _error_code(
+        data.get("error") or data.get("error_code") or data.get("Code") or data.get("code") or data.get("errorCode"),
+        secrets,
+    )
     request_id = next(
         (
             safe
             for value in (
                 data.get("request_id"),
-                data.get("requestId"),
                 data.get("RequestId"),
+                data.get("requestId"),
                 data.get("requestid"),
                 data.get("RequestID"),
+                headers.get("x-idaas-request-id"),
                 headers.get("x-acs-request-id"),
                 headers.get("x-acs-requestid"),
                 headers.get("x-request-id"),
+                headers.get("x-ca-request-id"),
                 headers.get("request-id"),
             )
             if (safe := _identifier(value, secrets)) is not None
@@ -177,10 +181,18 @@ def read_sts(response, token, vendor_key, required_fields):
         else:
             failure = _response_failure(response, _read_body(body), (token,))
         if _retry_metadata is not None:
-            _retry_metadata.attach_retry_hint(failure, hint)
+            if hint is None and hasattr(_core_response, "_attach_throttling_retry_hint"):
+                _core_response._attach_throttling_retry_hint(
+                    failure, response.status_code, getattr(response, "headers", None), hint
+                )
+            else:
+                _retry_metadata.attach_retry_hint(failure, hint)
         raise failure
     data = _read_body(response.body)
     credential = data.get("cloudAccountRoleAccessCredential") if isinstance(data, dict) else None
+    if not credential and isinstance(data, dict) and data.get("code") in (401, "401"):
+        _, request_id = _fields(response, data, (token,))
+        raise ClientException("401", "PAM authentication failed", request_id, 401)
     sts = credential.get(vendor_key) if isinstance(credential, dict) else None
     if not isinstance(sts, dict) or any(
         not isinstance(sts.get(field), str) or not sts[field] or sts[field] != sts[field].strip()

@@ -13,7 +13,6 @@ from cloud_idaas.adapter.aws.pam.credentials_provider import IDaaSPamAwsCredenti
 from cloud_idaas.core import (
     CacheException,
     ClientException,
-    CredentialException,
     IDaaSException,
     IDaaSMachineCredentialProvider,
     ServerException,
@@ -55,19 +54,26 @@ def test_constructor_keeps_public_property_assignment():
 
 @pytest.mark.parametrize("setting", ["role_arn", "oidc_token_provider"])
 def test_changed_identity_does_not_inherit_previous_cooldown(setting, sample_sts_response_body, monkeypatch):
-    pytest.importorskip("cloud_idaas.core.http._retry_hint")
-    monkeypatch.setattr(cached_result_supplier, "_monotonic", lambda: 100.0)
+    retry_hint = pytest.importorskip("cloud_idaas.core.http._retry_hint")
+    # Use the same clock for the Retry-After deadline and the cache's cooldown check.
+    clock = Mock(wraps=retry_hint.time)
+    clock.monotonic.return_value = 100.0
+    monkeypatch.setattr(retry_hint, "time", clock)
+    monkeypatch.setattr(cached_result_supplier, "_monotonic", clock.monotonic)
     source = Mock()
     source.get_oidc_token.return_value = "fixture-token"
     replacement = Mock()
     replacement.get_oidc_token.return_value = "replacement-token"
     valid = HttpResponse(200, sample_sts_response_body)
     unavailable = HttpResponse(503, '{"error":"service_unavailable"}')
+    unavailable.headers = {"Retry-After": "3"}
     pam = Mock(side_effect=[unavailable, valid])
     with _build_provider(oidc_token_provider=source) as role:
         monkeypatch.setattr(role._owned_transport, "send", pam)
         if setting == "oidc_token_provider":
-            source.get_oidc_token.side_effect = ServerException("503", "Fixture unavailable", status_code=503)
+            source.get_oidc_token.side_effect = ServerException(
+                "503", "Fixture unavailable", status_code=503, retry_after=3
+            )
             pam.side_effect = None
             pam.return_value = valid
         with pytest.raises(ServerException):
@@ -227,12 +233,12 @@ def test_source_cooldown_does_not_start_a_new_role_cooldown(monkeypatch):
     ) as source, _build_provider(oidc_token_provider=source) as role:
         with pytest.raises(CacheException):
             source.get_bearer_token()
-        clock[0] = 219.0
+        clock[0] = 159.0
         pam = Mock()
         monkeypatch.setattr(role._owned_transport, "send", pam)
         with pytest.raises(IDaaSException) as caught:
             role.resolve_credentials()
-        assert caught.value._cooling_down.until == 220.0
+        assert caught.value._cooling_down.until == 160.0
         assert role.get_cached_result_supplier()._refresh_coordinator._failure_count == 0
         token_http.send.assert_called_once()
         pam.assert_not_called()
@@ -261,18 +267,76 @@ def test_source_denial_preserves_cached_role(status, code, empty_token, sample_s
             "" if empty_token else ServerException("503", "fixture", status_code=503),
             "fixture-recovered-token",
         ]
-        with pytest.raises(ClientException) as denied:
-            role.resolve_credentials()
-        assert denied.value.status_code == status
-        if empty_token:
-            with pytest.raises(CredentialException, match="InvalidTokenResponse"):
-                role.resolve_credentials()
-        else:
-            with pytest.raises(ServerException) as unavailable:
-                role.resolve_credentials()
-            assert unavailable.value.status_code == 503
+        assert role.resolve_credentials() == previous
+        assert cache._refresh_coordinator._failure.status == status
+        now[0] += 1
+        assert role.resolve_credentials() == previous
+        assert cache._refresh_coordinator._failure.code == ("InvalidTokenResponse" if empty_token else "503")
         pam.send.assert_called_once()
         now[0] += 6
         pam.send.return_value = HttpResponse(503, '{"error":"service_unavailable"}')
         assert role.resolve_credentials() == previous
         assert pam.send.call_count == 2
+
+
+@pytest.mark.parametrize("status,code", [(400, "Throttling.Api"), (500, "InvalidParameter.OverLimit")])
+def test_sts_singleflight_retries_and_preserves_committed_diagnostics(
+    status, code, sample_sts_response_body, monkeypatch
+):
+    source = Mock()
+    source.get_oidc_token.return_value = "first-token"
+    response = HttpResponse(status, json.dumps({"error_code": code}))
+    response.headers = {"X-IDaaS-Request-Id": "reqpre_limit"}
+    pam = Mock(side_effect=[response, response, HttpResponse(200, sample_sts_response_body), response])
+    with _build_provider(oidc_token_provider=source) as role:
+        monkeypatch.setattr(role._owned_transport, "send", pam)
+        cache = role.get_cached_result_supplier()
+        sleeps = []
+        cache._sleeper = sleeps.append
+        cache._random_source = lambda: 0.0
+        with ThreadPoolExecutor(16) as pool:
+            assert all(pool.map(lambda _: role.resolve_credentials() is not None, range(50)))
+        assert sleeps == pytest.approx([0.15, 0.3])
+        assert pam.call_count == 3
+        original = cache._cached_value
+        assert role.oidc_token == "first-token" and role.expiration == original.expires_at
+        source.get_oidc_token.return_value = "next-token"
+        cache._clock = lambda: original.stale_time
+        with ThreadPoolExecutor(16) as pool:
+            assert all(pool.map(lambda _: role.resolve_credentials() is not None, range(50)))
+        assert pam.call_count == 4
+        assert len(sleeps) == 2 and role.oidc_token == "first-token"
+        assert cache._cached_value is original
+        failure = cache._refresh_coordinator._failure
+        assert (failure.status, failure.code, failure.request_id) == (status, code, "reqpre_limit")
+
+
+@pytest.mark.parametrize("status,code", [(400, "Throttling.Api"), (500, "InvalidParameter.OverLimit")])
+def test_sts_cold_retry_after_suppresses_replay(status, code, monkeypatch, caplog):
+    response = HttpResponse(status, json.dumps({"Code": code, "Message": "INTERNAL_SENTINEL"}))
+    response.headers = {"Retry-After": "5", "X-IDaaS-Request-Id": "reqdaily_limit"}
+    pam = Mock(return_value=response)
+    with _build_provider() as role:
+        monkeypatch.setattr(role._owned_transport, "send", pam)
+        for _ in range(2):
+            with pytest.raises(ClientException if status == 400 else ServerException) as failure:
+                role.resolve_credentials()
+            assert failure.value.error_code == code
+            assert failure.value.request_id == "reqdaily_limit"
+            assert failure.value.retry_after == 5
+            assert failure.value.error_message == "INTERNAL_SENTINEL"
+            assert "INTERNAL_SENTINEL" not in f"{failure.value!r} {failure.value} {caplog.text}"
+        pam.assert_called_once()
+        assert role.oidc_token is None and role.expiration is None
+
+
+def test_pop_no_payload(monkeypatch):
+    response = HttpResponse(200, '{"code":"401"}')
+    response.headers = {"X-Ca-Request-Id": "reqzdaily_proxy"}
+    pam = Mock(return_value=response)
+    with _build_provider() as role:
+        monkeypatch.setattr(role._owned_transport, "send", pam)
+        with pytest.raises(ClientException) as failure:
+            role.resolve_credentials()
+        assert (failure.value.status_code, failure.value.request_id) == (401, "reqzdaily_proxy")
+        pam.assert_called_once()

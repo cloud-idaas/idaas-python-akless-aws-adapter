@@ -28,15 +28,15 @@ def test_retry_after_survives_pam_refresh_and_public_error(monkeypatch, error_bo
         reply = SimpleNamespace(status=503, headers={"Retry-After": "120"}, data=error_body)
         request = Mock(return_value=reply)
         monkeypatch.setattr(provider._owned_transport._http, "request", request)
-        for now in (100, 105, 219):
+        for now in (100, 105, 159):
             clock[0] = now
             with pytest.raises(ServerException) as failure:
                 provider.resolve_credentials()
             assert failure.value.status_code == 503
             assert failure.value._retry_hint.not_before == 220
-            assert failure.value._cooling_down.until == 220
+            assert failure.value._cooling_down.until == 160
         request.assert_called_once()
-        clock[0] = 220
+        clock[0] = 160
         with pytest.raises(ServerException):
             provider.resolve_credentials()
         assert request.call_count == 2
@@ -51,7 +51,7 @@ def test_retry_after_survives_pam_refresh_and_public_error(monkeypatch, error_bo
         (404, "cloud_account_role_not_found", False),
     ],
 )
-def test_pam_denial_cannot_return_cached_sts(monkeypatch, status, code, unreadable):
+def test_pam_denial_preserves_cached_sts(monkeypatch, status, code, unreadable):
     pytest.importorskip("cloud_idaas.core.http._retry_hint")
     now = datetime.now(timezone.utc).replace(microsecond=0)
     expires = now + timedelta(seconds=200)
@@ -78,11 +78,10 @@ def test_pam_denial_cannot_return_cached_sts(monkeypatch, status, code, unreadab
         assert provider.resolve_credentials().expiration == expires
         now += timedelta(seconds=190)
         for _ in range(2):
-            with pytest.raises(ClientException) as error:
-                provider.resolve_credentials()
-            assert (error.value.status_code, error.value.error_code) == (status, code)
-            assert not hasattr(error.value, "_cooling_down")
-        assert request.call_count == 3
+            assert provider.resolve_credentials().expiration == expires
+        assert request.call_count == 2
+        failure = provider.get_cached_result_supplier()._refresh_coordinator._failure
+        assert (failure.status, failure.code) == (status, code)
 
 
 def test_pam_read_failure_keeps_sanitized_status_and_request_id(monkeypatch):

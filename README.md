@@ -3,7 +3,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
-[![Version](https://img.shields.io/badge/version-0.0.5b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
+[![Version](https://img.shields.io/badge/version-0.0.6b0-blue)](https://pypi.org/project/cloud-idaas-akless-aws-adapter/)
 
 [简体中文](README_zh.md) | English
 
@@ -11,7 +11,7 @@ Python SDK for IDaaS (Identity as a Service) AKless AWS Adapter — Enables AK-f
 
 ## STS session duration
 
-This adapter requires `cloud-idaas-core==0.0.9b0`. To run prefetch on the calling thread, pass `async_credential_update_enabled=False` to the provider or factory.
+This adapter requires `cloud-idaas-core>=0.0.10b0`. To run prefetch on the calling thread, pass `async_credential_update_enabled=False` to the provider or factory.
 
 The provider constructor and credential factory methods accept the optional keyword `duration_seconds` (900 to 43200). Omitting it leaves the requested duration up to PAM. The provider uses the expiration returned by PAM to start background prefetch at two thirds of the remaining lifetime and synchronous refresh at four fifths.
 
@@ -41,7 +41,7 @@ The provider constructor and credential factory methods accept the optional keyw
 
 - Python 3.9 or newer for STS credentials via `resolve_credentials()`.
 - Python 3.10 or newer with the `[boto3]` extra for `get_boto3_session()` and automatic refresh in AWS clients.
-- `cloud-idaas-core==0.0.9b0`.
+- `cloud-idaas-core>=0.0.10b0`.
 
 ## Installation
 
@@ -218,15 +218,25 @@ provider = IDaaSPamAwsCredentialsProvider(
 )
 ```
 
-### Upgrading to 0.0.4b0
+### Credential deadlines
 
-Credential resolution and boto3 signing check the earliest trusted deadline. An expired credential raises `ExpiredCredential`; malformed deadlines raise `InvalidExpiration`. Account for both codes in retry logic. Omitting `accessCredentialExpiresAt` allows the STS expiration to govern. An explicit JSON null is invalid. A supplied `expiredTime` also caps the credential lifetime. If the cache is expired and waiting for another caller's refresh times out, the outer `CredentialException` has code `ExpiredCredential`, with a sanitized `ConcurrentOperationException` in `__cause__`. Only identifier-like upstream business codes and three-digit HTTP error codes are retained. Other values fall back to a safe category or HTTP status. Use the request ID to correlate logs. The factory inherits Core TLS certificate verification settings, so check production configuration when upgrading.
+Credential resolution and boto3 signing check the earliest trusted deadline. An expired credential raises `ExpiredCredential`; malformed deadlines raise `InvalidExpiration`. Account for both codes in retry logic. Omitting `accessCredentialExpiresAt` allows the STS expiration to govern. An explicit JSON null is invalid. A supplied `expiredTime` also caps the credential lifetime. Only identifier-like upstream business codes and three-digit HTTP error codes are retained. Other values fall back to a safe category or HTTP status. Use the request ID to correlate logs. The factory inherits Core TLS certificate verification settings, so check production configuration when upgrading.
 
 ## Credential refresh and identity changes
 
-With Core 0.0.9b0, a retryable refresh failure starts a cooldown. During cooldown, the provider skips refresh and returns an unexpired cached credential only if the refresh policy permits it. An explicit authentication or authorization refusal stops delivery of the cached credential.
+### Upgrading to 0.0.6b0
 
-With Core 0.0.9b0, changing `role_arn` or replacing `oidc_token_provider` clears the prior identity's STS cache and cooldown. Subsequent access fetches credentials for the new identity. Callers retain previously returned STS snapshots, subject to their original expiration and cloud permissions.
+Use `cloud-idaas-core>=0.0.10b0`. A validated PAM `error_code` such as `ThrottlingException` can replace the fallback `HTTP_400`. For HTTP checks use `status_code` or inspect the cause (`ClientException` for 4xx, `ServerException` for 5xx). A POP 200 with `code=401` and no role credential maps to a 401 client error. Log the available `request_id`, including values from `X-IDaaS-Request-Id`.
+
+Import `classify_error` from `cloud_idaas.core` and pass the caught exception to inspect `kind`, `is_throttling` and `is_retryable`. A 400 `ThrottlingException` is throttling. A 400 `IDPCommunicationError` is transient and does not trigger the STS throttling retries.
+
+- **First fetch or expired STS credential.** Concurrent callers share a refresh. Only throttling triggers up to three retries. The 2-second budget limits scheduled backoffs. A late wake-up counts against future waits. The scheduled retry still runs if the 3500 ms budget (including network time) and caller deadline allow it. An in-flight request keeps its original timeout and can still succeed later. Avoid adding HTTP retries.
+- **Renewal.** There are no blocking retries while the credential is valid. Ordinary failures, including HTTP 401/403, preserve it. After failed prefetch, both modes can use it until the stale threshold. From that threshold, only `LENIENT` (default) can fall back on failure or during cooldown. Set the provider's `stale_value_behavior` to `StaleValueBehavior.STRICT` to receive the error.
+- **Cooldown.** A failed first fetch has no local cooldown. Failed renewals use 1, 2, 4, 8 and then 10 seconds plus up to 20% jitter. Expiry resets the local delay once, preserving eligible `Retry-After` limits of up to 60 seconds. The first unrestricted call refreshes immediately. If it fails, cooldown restarts at 1 second. No requests run during cooldown and neither mode returns expired credentials.
+
+### Changing identity
+
+With Core 0.0.10b0, changing `role_arn` or replacing `oidc_token_provider` clears the prior identity's STS cache and cooldown. Subsequent access fetches credentials for the new identity. Callers retain previously returned STS snapshots, subject to their original expiration and cloud permissions.
 
 With the default transport, PAM response-body timeouts can report `ReadTimeOut`. The diagnostics can also retain the HTTP status and request ID when available.
 
